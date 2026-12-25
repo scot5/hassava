@@ -70,9 +70,11 @@ class FakeAudioInput : AudioInput {
 }
 
 class FakeAudioOutput : AudioOutput {
-    // No-op: tests assert on the thread and state, not on audio playback.
-    override suspend fun play(url: String) {}
+    override suspend fun play(url: String) {
+        // No-op: tests assert on the thread and state, not on audio playback.
+    }
 
-    // No-op: nothing is playing in the fake.
-    override fun stop() {}
+    override fun stop() {
+        // No-op: nothing is playing in the fake.
+    }
 }
