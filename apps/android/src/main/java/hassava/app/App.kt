@@ -121,10 +121,15 @@ private fun TalkScreen(
     val busy = state.status == AssistStatus.LISTENING ||
         state.status == AssistStatus.PROCESSING ||
         state.status == AssistStatus.SPEAKING
+    // A run accepted while the connection was down waits for it to recover
+    // (issue #30); Cancel stays visible while one waits.
+    val waiting = state.waitingForConnection
     // Send admission mirrors AppViewModel.sendTyped: refused while
-    // disconnected, listening or processing; allowed while a reply plays,
+    // disconnected, listening or processing, and while a run waits for the
+    // connection (at most one waiting run); allowed while a reply plays,
     // where sending interrupts the playback (spec 01).
     val sendEnabled = typedText.isNotBlank() &&
+        !waiting &&
         state.status != AssistStatus.DISCONNECTED &&
         state.status != AssistStatus.LISTENING &&
         state.status != AssistStatus.PROCESSING
@@ -181,8 +186,15 @@ private fun TalkScreen(
                 items(state.thread) { item -> ThreadItemBubble(item) }
             }
 
-            // Transient run status line (spec 06): Listening, Processing, Speaking.
-            if (busy) {
+            // Transient run status line (spec 06): Waiting for connection, Listening,
+            // Processing, Speaking.
+            if (waiting) {
+                Text(
+                    text = "Waiting for connection…",
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                )
+            } else if (busy) {
                 val statusText = when (state.status) {
                     AssistStatus.LISTENING -> "Listening…"
                     AssistStatus.PROCESSING -> "Processing…"
@@ -206,7 +218,7 @@ private fun TalkScreen(
             // Cancel sits above the input bar: the hold button is anchored to
             // the bottom of the screen, so adding or removing Cancel here never
             // moves it out from under the user's finger mid-gesture.
-            if (busy) {
+            if (busy || waiting) {
                 Button(
                     onClick = viewModel::cancel,
                     modifier = Modifier

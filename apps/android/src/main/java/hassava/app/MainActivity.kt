@@ -6,7 +6,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.viewModels
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
-import hassava.core.OkHttpHaTransportFactory
 
 /** Single-activity entry point of the chat app (spec 06). */
 class MainActivity : ComponentActivity() {
@@ -19,10 +18,7 @@ class MainActivity : ComponentActivity() {
         object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                return AppViewModel(
-                    applicationContext,
-                    AndroidSecureStore(applicationContext),
-                ) { OkHttpHaTransportFactory() } as T
+                return AppViewModel.create(applicationContext) as T
             }
         }
     }

@@ -30,25 +30,34 @@ of spec 03 later: each reply can carry a card rendered as a thread item.
   typed run. The draft is cleared only when the send is accepted. While the
   connection is down, a typed message is accepted, appears in the thread and
   is sent when the connection recovers (decision with the owner,
-  2026-12-25); at most one message waits, and Clear cancels it. A Cancel
-  that reaches waiting submissions is a follow-up.
+  2026-12-25); at most one message waits, and Clear and Cancel both retract
+  it (issue #30).
+- **Waiting for the connection** (issue #30). A hold-to-talk press accepted
+  while the connection is down waits the same way as a typed message. Cancel
+  stays visible while a run waits and retracts it — a cancelled waiting run
+  is never transmitted when the connection recovers. At most one run waits
+  at a time: further submissions while one waits are refused, so runs cannot
+  pile up.
 
 ## Layout
 
 - Message list: the user's messages (spoken transcript or typed text) and
-  the assistant's replies as chat bubbles; the run status (Listening,
-  Processing, Speaking) shows as a transient line, and errors appear in the
-  thread.
+  the assistant's replies as chat bubbles; the run status (Waiting for
+  connection, Listening, Processing, Speaking) shows as a transient line,
+  and errors appear in the thread.
 - Input bar at the bottom: hold-to-talk button and the text field with a
   send action.
-- Cancel stays reachable in every active state (spec 01 § State machine),
-  and the hold button must not move while a gesture is in progress — the
-  milestone 2 lesson.
+- Cancel stays reachable in every active state (spec 01 § State machine)
+  and while a run waits for the connection, and the hold button must not
+  move while a gesture is in progress — the milestone 2 lesson.
 
 ## Behaviour
 
 - Follow-up questions keep the HA `conversation_id` until the thread is
   cleared.
+- A run that waits for the connection shows "Waiting for connection…" and
+  Cancel; cancelling it means it is never transmitted when the connection
+  recovers (issue #30).
 - Starting to talk while a reply is playing stops playback (spec 01 § State
   machine); a typed send does the same.
 - The message list follows appended messages while the reader is at the end;
