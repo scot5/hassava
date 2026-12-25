@@ -34,6 +34,7 @@ Run the checks of every module you touched before you call a task done.
 | `core/` | repo root | `./gradlew :core:build :core:jvmTest` (no lint configured yet) |
 | `cli/` | repo root | `./gradlew :cli:build` (no lint configured yet) |
 | `apps/android/` | repo root | `./gradlew :apps:android:assembleDebug :apps:android:lintDebug` |
+| `ha-integration/` | `ha-integration/` | `python -m pytest` (first run: `python -m pip install -r requirements_test.txt`) |
 
 When you add a module, add its build, lint and test commands to this table in the same change.
 

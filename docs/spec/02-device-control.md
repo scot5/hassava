@@ -57,6 +57,25 @@ Build option 1 first. Turning Wi-Fi off can cut the client off from HA, so send 
 - `target` defaults to the client that started the conversation. If it is unclear, the assistant asks.
 - Offer only the tools relevant to the clients that are online.
 
+### Wire protocol (decided 2026-12-25, milestone 3)
+
+Registration and commands run over the client's own HA WebSocket connection, through commands the integration registers with `websocket_api.async_register_command`. The client keeps its own increasing message ids (spec 01); the integration pushes commands back as events on the client's subscription id, which cannot collide with them because HA only checks id increase on client-to-server messages.
+
+1. **Register** — client to HA, once per connection, right after auth:
+   `{"id": N, "type": "hassava/register", "client_id": "<stable id>", "name": "<device name>", "platform": "android", "app_version": "<version>", "capabilities": ["volume"]}`
+   The result carries `{"device_id": "<HA device registry id>"}`. The client keeps the device_id and passes it as `device_id` in every Assist run (spec 01). When the integration is not installed HA answers `unknown_command`; the client then continues without device features — the voice loop must keep working.
+2. **Subscribe** — client to HA, right after registering:
+   `{"id": M, "type": "hassava/subscribe_commands"}`. The integration records the subscription id as the address it pushes command events to. The disconnect callback is installed earlier, at register time, in `connection.subscriptions` keyed by the register message id; HA runs every cancel callback when the socket closes, which is how the integration marks the client's entities unavailable — including a client that registered but never subscribed.
+3. **Command** — integration to client, as an event on the subscription id:
+   `{"id": M, "type": "event", "event": {"type": "command", "command": { ...the message format below... }}}`
+   The client drops expired commands and duplicate command ids, executes the rest through its `DeviceController`, and answers:
+4. **Result** — client to HA:
+   `{"id": K, "type": "hassava/command_result", "command_id": "<uuid>", "result": "success" | "needs_user_action" | "unsupported" | "failed", "error": "<reason, only with failed>"}`
+
+**Volume (milestone 3).** The command is `volume.set` with `arguments.volume` a float from 0.0 to 1.0 of the stream maximum. Android sets the music stream (`AudioManager.STREAM_MUSIC`), the stream the app plays its replies on. HA exposes the volume as a `number` entity (0 to 1, step 0.01, slider) on the client's device; moving the slider sends the command and waits for the result, so the entity state only changes when the client confirms it.
+
+**The integration** is a standard custom component with a config flow (a single entry, no credentials). Install: copy `ha-integration/custom_components/hassava` into HA's `config/custom_components/`, restart HA, then add "hassava" under Settings → Devices & services. Developed against HA 2026.12.3, whose validation engine is `probatio`; the integration falls back to `voluptuous` on older HA versions.
+
 ## Message format
 
 ```json
@@ -79,6 +98,13 @@ Build option 1 first. Turning Wi-Fi off can cut the client off from HA, so send 
 - Shutdown and restart show a cancellable countdown (default 15 seconds).
 - Each capability can be turned off per device.
 - Keep a local log of executed commands.
+
+### Milestone 3 acceptance
+
+- [ ] The Android app appears as an HA device with a volume number entity while it is connected
+- [ ] Moving the volume slider in HA changes the phone's volume, and the entity state follows the client's confirmed result
+- [ ] The entity becomes unavailable when the app disconnects
+- [ ] The voice loop still works when the integration is not installed
 
 ## Acceptance criteria
 

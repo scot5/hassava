@@ -15,12 +15,16 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Instant
 
 class HaClientTest {
 
@@ -775,6 +779,193 @@ class HaClientTest {
         job.join()
         assertTrue(output.played.isEmpty())
     }
+
+    @Test
+    fun registersThenRunsPassDeviceId() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport, _) = connectRegisteredClient(factory)
+        val register = Json.parseToJsonElement(
+            transport.sentTexts().last { it.contains("hassava/register") },
+        ).jsonObject
+        assertEquals("cid-1", register["client_id"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("Test phone", register["name"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("android", register["platform"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("0.3", register["app_version"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("volume", register["capabilities"]?.jsonArray?.get(0)?.jsonPrimitive?.contentOrNull)
+
+        val job = launch { client.runTyped("Hi").collect {} }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val run = lastRunCommand(transport)
+        assertEquals("dev-123", run["device_id"]?.jsonPrimitive?.contentOrNull)
+        finishRun(transport, run["id"]!!.jsonPrimitive.intOrNull!!, "conv-1", "Hello")
+        job.join()
+    }
+
+    @Test
+    fun registrationFailureKeepsTheVoiceLoopWorking() = runTest {
+        val factory = FakeTransportFactory()
+        val client = HaClient(
+            HaConfig("http://ha.local:8123", "TOKEN"),
+            factory,
+            backgroundScope,
+            reconnectInitialDelay = 10.milliseconds,
+            reconnectMaxDelay = 40.milliseconds,
+            clientInfo = ClientInfo("cid-1", "Test phone", "android", "0.3"),
+            deviceController = FakeDeviceController(),
+        )
+        client.start()
+        awaitUntil { factory.transports.isNotEmpty() }
+        val transport = factory.transports.last()
+        transport.serverSends("""{"type":"auth_required","ha_version":"2026.12.3"}""")
+        awaitUntil { transport.sentTexts().isNotEmpty() }
+        transport.serverSends("""{"type":"auth_ok","ha_version":"2026.12.3"}""")
+        awaitUntil { transport.sentTexts().any { it.contains("hassava/register") } }
+        val register = Json.parseToJsonElement(
+            transport.sentTexts().last { it.contains("hassava/register") },
+        ).jsonObject
+        val registerId = register["id"]!!.jsonPrimitive.intOrNull!!
+        // The integration is not installed: HA answers unknown_command.
+        transport.serverSends(
+            """{"id":$registerId,"type":"result","success":false,"error":{"code":"unknown_command","message":"Unknown command."}}""",
+        )
+        advanceTimeBy(100)
+        runCurrent()
+        assertTrue(transport.sentTexts().none { it.contains("hassava/subscribe_commands") })
+
+        // The voice loop still works, without a device id.
+        val job = launch { client.runTyped("Hi").collect {} }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val run = lastRunCommand(transport)
+        assertNull(run["device_id"])
+        finishRun(transport, run["id"]!!.jsonPrimitive.intOrNull!!, "conv-1", "Hello")
+        job.join()
+        assertEquals(AssistStatus.IDLE, client.state.value.status)
+    }
+
+    @Test
+    fun executesPushedCommandAndReportsTheResult() = runTest {
+        val factory = FakeTransportFactory()
+        val controller = FakeDeviceController()
+        val (_, transport, subscriptionId) = connectRegisteredClient(factory, controller)
+        transport.serverSends(
+            commandEvent(subscriptionId, "cmd-1", "volume.set", """{"volume":0.3}""", "2026-12-25T12:05:00Z"),
+        )
+        awaitUntil { controller.executed.isNotEmpty() }
+        assertEquals("cmd-1", controller.executed[0].id)
+        assertEquals("volume.set", controller.executed[0].name)
+        awaitUntil { transport.sentTexts().any { it.contains("hassava/command_result") } }
+        val result = Json.parseToJsonElement(
+            transport.sentTexts().last { it.contains("hassava/command_result") },
+        ).jsonObject
+        assertEquals("cmd-1", result["command_id"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("success", result["result"]?.jsonPrimitive?.contentOrNull)
+    }
+
+    @Test
+    fun failedCommandReportsTheReason() = runTest {
+        val factory = FakeTransportFactory()
+        val controller = FakeDeviceController(result = CommandResult.Failed("stream busy"))
+        val (_, transport, subscriptionId) = connectRegisteredClient(factory, controller)
+        transport.serverSends(
+            commandEvent(subscriptionId, "cmd-1", "volume.set", "{}", "2026-12-25T12:05:00Z"),
+        )
+        awaitUntil { transport.sentTexts().any { it.contains("hassava/command_result") } }
+        val result = Json.parseToJsonElement(
+            transport.sentTexts().last { it.contains("hassava/command_result") },
+        ).jsonObject
+        assertEquals("failed", result["result"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("stream busy", result["error"]?.jsonPrimitive?.contentOrNull)
+    }
+
+    @Test
+    fun dropsExpiredAndDuplicateCommands() = runTest {
+        val factory = FakeTransportFactory()
+        val controller = FakeDeviceController()
+        val (_, transport, subscriptionId) = connectRegisteredClient(factory, controller)
+        // Expired before the fake clock's now (12:00): dropped unexecuted.
+        transport.serverSends(
+            commandEvent(subscriptionId, "cmd-old", "volume.set", "{}", "2026-12-25T11:00:00Z"),
+        )
+        transport.serverSends(
+            commandEvent(subscriptionId, "cmd-1", "volume.set", "{}", "2026-12-25T12:05:00Z"),
+        )
+        // Duplicate id: ignored (spec 02).
+        transport.serverSends(
+            commandEvent(subscriptionId, "cmd-1", "volume.set", "{}", "2026-12-25T12:05:00Z"),
+        )
+        awaitUntil { controller.executed.size == 1 }
+        advanceTimeBy(100)
+        runCurrent()
+        assertEquals(1, controller.executed.size)
+        assertEquals("cmd-1", controller.executed[0].id)
+        assertEquals(1, transport.sentTexts().count { it.contains("hassava/command_result") })
+    }
+
+    @Test
+    fun reconnectRegistersAgain() = runTest {
+        val factory = FakeTransportFactory()
+        val (_, transport, _) = connectRegisteredClient(factory)
+        transport.close()
+        awaitUntil { factory.transports.size >= 2 }
+        val transport2 = factory.transports.last()
+        transport2.serverSends("""{"type":"auth_required","ha_version":"2026.12.3"}""")
+        awaitUntil { transport2.sentTexts().isNotEmpty() }
+        transport2.serverSends("""{"type":"auth_ok","ha_version":"2026.12.3"}""")
+        awaitUntil { transport2.sentTexts().any { it.contains("hassava/register") } }
+    }
+
+    /**
+     * Connects a client that registers with the integration, answers the
+     * register and subscribe commands, and returns the client, the transport
+     * and the subscription id commands arrive on.
+     */
+    private suspend fun TestScope.connectRegisteredClient(
+        factory: FakeTransportFactory,
+        controller: FakeDeviceController = FakeDeviceController(),
+        clock: Clock = FakeClock(Instant.parse("2026-12-25T12:00:00Z")),
+    ): Triple<HaClient, FakeTransport, Int> {
+        val client = HaClient(
+            HaConfig("http://ha.local:8123", "TOKEN"),
+            factory,
+            backgroundScope,
+            reconnectInitialDelay = 10.milliseconds,
+            reconnectMaxDelay = 40.milliseconds,
+            clientInfo = ClientInfo("cid-1", "Test phone", "android", "0.3"),
+            deviceController = controller,
+            clock = clock,
+        )
+        client.start()
+        awaitUntil { factory.transports.isNotEmpty() }
+        val transport = factory.transports.last()
+        transport.serverSends("""{"type":"auth_required","ha_version":"2026.12.3"}""")
+        awaitUntil { transport.sentTexts().isNotEmpty() }
+        transport.serverSends("""{"type":"auth_ok","ha_version":"2026.12.3"}""")
+        awaitUntil { client.state.value.status == AssistStatus.IDLE }
+        awaitUntil { transport.sentTexts().any { it.contains("hassava/register") } }
+        val register = Json.parseToJsonElement(
+            transport.sentTexts().last { it.contains("hassava/register") },
+        ).jsonObject
+        val registerId = register["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends(
+            """{"id":$registerId,"type":"result","success":true,"result":{"device_id":"dev-123"}}""",
+        )
+        awaitUntil { transport.sentTexts().any { it.contains("hassava/subscribe_commands") } }
+        val subscribe = Json.parseToJsonElement(
+            transport.sentTexts().last { it.contains("hassava/subscribe_commands") },
+        ).jsonObject
+        val subscriptionId = subscribe["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends("""{"id":$subscriptionId,"type":"result","success":true}""")
+        return Triple(client, transport, subscriptionId)
+    }
+
+    private fun commandEvent(
+        subscriptionId: Int,
+        commandId: String,
+        name: String,
+        arguments: String,
+        expiresAt: String,
+    ): String =
+        """{"id":$subscriptionId,"type":"event","event":{"type":"command","command":{"id":"$commandId","command":"$name","arguments":$arguments,"expires_at":"$expiresAt"}}}"""
 
     private suspend fun TestScope.connectClient(factory: FakeTransportFactory): Pair<HaClient, FakeTransport> {
         val client = HaClient(

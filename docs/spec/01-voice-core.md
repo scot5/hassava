@@ -16,7 +16,7 @@ Shared Kotlin Multiplatform module. No UI and no direct platform calls. Targets:
 - Store tokens in the platform's secure storage, never in plain files or logs.
 - Early development (milestone 2 app): the app takes the HA URL and a long-lived token in a settings screen and keeps them in the platform's secure storage (Android: EncryptedSharedPreferences, see `apps/android`), written as one committed profile so a partial write cannot pair a new endpoint with an old token. OAuth sign-in replaces the long-lived token later.
 - Support a local and a remote URL and pick whichever is reachable.
-- Reconnect automatically with increasing delay, then register again.
+- Reconnect automatically with increasing delay, then register again. Registration is the `hassava/register` command of spec 02, sent once per connection right after auth; it must not delay the voice loop, and its failure (integration not installed) leaves the voice loop working.
 - Command ids must strictly increase on the wire across one connection: HA rejects a message whose id is not greater than every previous one with `id_reuse`. When starting a run retires an earlier one, the retirement's `unsubscribe_events` is sent first, so its command id is allocated before the new run's id.
 
 ## Assist pipeline
@@ -32,7 +32,7 @@ Start a run with `assist_pipeline/run`:
 - Wait for `stt-start` before sending audio.
 - Prefix every binary chunk with the `stt_binary_handler_id` byte from `run-start`. Send that byte alone to mark the end of speech.
 - Pass `conversation_id` to continue a conversation.
-- Pass `device_id` (from HA's device registry) so HA knows which client is asking. "This device" depends on it.
+- Pass `device_id` — since milestone 3 the id the companion integration returned at registration (spec 02), kept by the core and added to every run automatically — so HA knows which client is asking. "This device" depends on it.
 - Let the user pick a pipeline; default to HA's preferred one.
 - Play the audio URL from `tts-end`, resolved against the current HA URL. Absolute URLs are accepted only on the configured HA origin; URLs to other origins are refused, so a reply cannot send audio or data to a different host.
 
@@ -60,7 +60,7 @@ interface DeviceController { /* see 02-device-control.md */ }
 
 `AudioOutput.stop()` latches: after it has been called, `play()` must not start playback — the stop check and the player registration are one atomic step in the implementation, so a stop that runs first refuses the playback and a stop that runs after always reaches the player. Callers use a fresh output per run. This is what makes "a queued reply cannot start playback after Cancel returns" hold even when the run loop passed its currency check just before the cancel.
 
-Implemented for Android in `apps/android` (milestone 2): `AndroidAudioInput` (AudioRecord, 16 kHz mono PCM chunks), `AndroidAudioOutput` (MediaPlayer), `AndroidSecureStore` (EncryptedSharedPreferences). `DeviceController` arrives with the device-control milestone.
+Implemented for Android in `apps/android`: `AndroidAudioInput` (AudioRecord, 16 kHz mono PCM chunks), `AndroidAudioOutput` (MediaPlayer), `AndroidSecureStore` (EncryptedSharedPreferences), and since milestone 3 `AndroidDeviceController` (volume on the music stream, spec 02).
 
 ## Errors the user must be able to tell apart
 

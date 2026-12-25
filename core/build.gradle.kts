@@ -24,7 +24,12 @@ kotlin {
     sourceSets {
         commonMain.dependencies {
             implementation(libs.kotlinx.coroutines.core)
-            implementation(libs.kotlinx.serialization.json)
+            // api, not implementation: DeviceCommand.arguments exposes
+            // JsonObject in the public DeviceController interface, so app
+            // modules that implement it need the type on their compile
+            // classpath (spec 01: platform features sit behind these
+            // interfaces).
+            api(libs.kotlinx.serialization.json)
             implementation(libs.ktor.client.core)
             implementation(libs.ktor.client.websockets)
         }
