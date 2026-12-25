@@ -67,11 +67,11 @@ interface DeviceController { /* see 02-device-control.md */ }
 - [x] A typed question returns a reply in the command-line client
 - [ ] A spoken English and a spoken Dutch command both work
 - [x] A follow-up question keeps its context
-- [ ] The client recovers by itself after HA restarts
+- [x] The client recovers by itself after HA restarts
 - [ ] Cancelling stops both recording and playback
 - [x] Protocol code has unit tests against a fake WebSocket server
 
-Results, 2026-12-25: a typed reply, follow-up context and `:quit` were reported working against the owner's own Home Assistant (HA version not recorded). The unit-test criterion was verified in the same session: 23 tests pass with `./gradlew :core:jvmTest` against a fake WebSocket.
+Results, 2026-12-25: a typed reply, follow-up context, `:quit` and recovery after a Home Assistant restart were reported working against the owner's own Home Assistant (HA version not recorded). The unit-test criterion was verified in the same session: 23 tests pass with `./gradlew :core:jvmTest` against a fake WebSocket.
 
 ## Later: raise to talk (Wear OS)
 
