@@ -22,4 +22,11 @@ interface HaTransport {
 fun interface HaTransportFactory {
     /** Opens the socket; throws when the connection cannot be established. */
     suspend fun connect(url: String): HaTransport
+
+    /**
+     * Releases factory resources (for example an HTTP client). Called by
+     * [HaClient.stop] on final shutdown; reconnects keep the factory open.
+     * The factory is owned by one client.
+     */
+    fun close() {}
 }

@@ -134,7 +134,12 @@ internal fun runMessage(
     if (deviceId != null) put("device_id", deviceId)
 }.toString()
 
-internal fun unsubscribeMessage(id: Int): String = buildJsonObject {
-    put("id", id)
-    put("type", "unsubscribe")
+/**
+ * Cancels a subscription. HA requires a fresh command id, type
+ * "unsubscribe_events" and the id of the run being cancelled as "subscription".
+ */
+internal fun unsubscribeMessage(commandId: Int, subscriptionId: Int): String = buildJsonObject {
+    put("id", commandId)
+    put("type", "unsubscribe_events")
+    put("subscription", subscriptionId)
 }.toString()

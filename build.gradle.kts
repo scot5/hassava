@@ -4,7 +4,8 @@
 //
 // Dependency versions are locked (gradle.lockfile in each module, committed).
 // After changing a version in gradle/libs.versions.toml, regenerate the locks
-// with ./gradlew --write-locks and commit the updated lockfiles.
+// with ./gradlew --write-locks --write-verification-metadata sha256 and commit
+// the updated files in the same change.
 allprojects {
     dependencyLocking {
         lockAllConfigurations()

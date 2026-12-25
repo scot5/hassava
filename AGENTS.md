@@ -31,8 +31,8 @@ Run the checks of every module you touched before you call a task done.
 | Module | Run in | Checks |
 | --- | --- | --- |
 | `probe-watch/` (local only) | `probe-watch/` | `./gradlew assembleDebug lintDebug` |
-| `core/` | repo root | `./gradlew :core:jvmTest` |
-| `cli/` | repo root | `./gradlew :cli:build` |
+| `core/` | repo root | `./gradlew :core:build :core:jvmTest` (no lint configured yet) |
+| `cli/` | repo root | `./gradlew :cli:build` (no lint configured yet) |
 
 When you add a module, add its build, lint and test commands to this table in the same change.
 

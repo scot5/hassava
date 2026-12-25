@@ -220,12 +220,77 @@ class HaClientTest {
         val id = lastRunCommand(transport)["id"]!!.jsonPrimitive.intOrNull!!
         client.cancelActiveRun()
         job.join()
-        awaitUntil { transport.sentTexts().any { it.contains("unsubscribe") } }
+        awaitUntil { transport.sentTexts().any { it.contains("unsubscribe_events") } }
         val unsubscribe = Json.parseToJsonElement(
-            transport.sentTexts().last { it.contains("unsubscribe") },
+            transport.sentTexts().last { it.contains("unsubscribe_events") },
         ).jsonObject
-        assertEquals(id, unsubscribe["id"]?.jsonPrimitive?.intOrNull)
+        // HA requires a fresh command id and the run id as "subscription".
+        assertEquals("unsubscribe_events", unsubscribe["type"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(id, unsubscribe["subscription"]?.jsonPrimitive?.intOrNull)
+        val commandId = unsubscribe["id"]!!.jsonPrimitive.intOrNull!!
+        assertTrue(commandId != id)
         awaitUntil { client.state.value.status == AssistStatus.IDLE }
+    }
+
+    @Test
+    fun stopFinishesActiveRunCollectors() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        val events = mutableListOf<PipelineEvent>()
+        val job = launch { client.runTyped("Long command").toList(events) }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        client.stop()
+        // The collector must finish instead of waiting on a dead connection.
+        withTimeout(5_000) { job.join() }
+        assertTrue(events.none { it == PipelineEvent.RunFinished })
+    }
+
+    @Test
+    fun questionDuringReconnectSurvivesFailedAttempt() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        factory.failuresBeforeSuccess = 1
+        transport.close()
+        runCurrent() // the drop is processed; the loop is in its backoff delay
+        val events = mutableListOf<PipelineEvent>()
+        val job = launch { client.runTyped("Hello").toList(events) }
+        runCurrent() // the question captures the pending connect signal and waits
+        advanceTimeBy(15) // first backoff (10 ms): this attempt fails once
+        runCurrent()
+        advanceTimeBy(25) // second backoff (20 ms): the next attempt connects
+        runCurrent()
+        assertEquals(2, factory.transports.size)
+        val second = factory.transports.last()
+        second.serverSends("""{"type":"auth_required"}""")
+        awaitUntil { second.sentTexts().isNotEmpty() }
+        second.serverSends("""{"type":"auth_ok"}""")
+        // The waiter held the signal across the failed attempt, so the
+        // authentication releases it and the question is sent.
+        awaitUntil { second.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id = lastRunCommand(second)["id"]!!.jsonPrimitive.intOrNull!!
+        finishRun(second, id, "conv-1", "Hi")
+        job.join()
+        assertTrue(events.contains(PipelineEvent.ReplyReceived("Hi", "conv-1", false)))
+    }
+
+    @Test
+    fun eventForCancelledRunIsIgnored() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        val job = launch { client.runTyped("Long command").collect {} }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id = lastRunCommand(transport)["id"]!!.jsonPrimitive.intOrNull!!
+        client.cancelActiveRun()
+        // The cancel coroutine closes the run channel; an event that arrives
+        // before the collector's cleanup must not reach the closed channel and
+        // must not disturb the connection.
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-end","data":null},"timestamp":"t"}""",
+        )
+        runCurrent()
+        job.join()
+        assertEquals(1, factory.connectCount)
+        assertEquals(AssistStatus.IDLE, client.state.value.status)
     }
 
     private suspend fun TestScope.connectClient(factory: FakeTransportFactory): Pair<HaClient, FakeTransport> {

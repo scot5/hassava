@@ -54,14 +54,25 @@ class HaClient(
         connectionJob = scope.launch { connectionLoop() }
     }
 
-    /** Stops the connection loop and closes the socket. */
+    /** Stops the connection loop, closes the socket and ends every active run.
+     * Final: a stopped client cannot be started again. */
     fun stop() {
         connectionJob?.cancel()
+        transportFactory.close()
         scope.launch {
-            mutex.withLock {
+            val channels = mutex.withLock {
                 if (!connectSignal.isCompleted) {
                     connectSignal.completeExceptionally(CancellationException("HaClient stopped"))
                 }
+                val open = pending.values.toList()
+                pending.clear()
+                activeRuns.clear()
+                open
+            }
+            // Close the run channels so collectors finish instead of waiting
+            // forever on a connection that is gone.
+            for (channel in channels) {
+                channel.close()
             }
         }
     }
@@ -114,8 +125,11 @@ class HaClient(
         scope.launch {
             val ids = mutex.withLock { activeRuns.toList() }
             for (id in ids) {
+                // unsubscribe_events needs its own fresh command id; the run id
+                // goes in the "subscription" field.
+                val commandId = mutex.withLock { ++lastCommandId }
                 try {
-                    sendCommand(HaFrame.Text(unsubscribeMessage(id)))
+                    sendCommand(HaFrame.Text(unsubscribeMessage(commandId, id)))
                 } catch (_: Exception) {
                     // Socket already dead; the connection loop handles the rest.
                 }
@@ -156,7 +170,13 @@ class HaClient(
             mutex.withLock {
                 transport = null
                 connected = false
-                if (!loginExpired) connectSignal = CompletableDeferred()
+                // Keep an incomplete signal: waiters captured it and the next
+                // authenticated attempt completes that same signal. Replace it
+                // only when an authenticated connection ended (the signal was
+                // completed by auth_ok), not on every failed attempt.
+                if (!loginExpired && connectSignal.isCompleted) {
+                    connectSignal = CompletableDeferred()
+                }
             }
             try {
                 session?.close()
@@ -207,7 +227,9 @@ class HaClient(
 
     private suspend fun dispatch(id: Int, message: ServerMessage) {
         val channel = mutex.withLock { pending[id] } ?: return
-        channel.send(message)
+        // The run may have finished and closed its channel after the lookup;
+        // a closed receiver must not throw into the connection loop.
+        channel.trySend(message)
     }
 
     private suspend fun onDisconnect(error: HaError) {
@@ -218,7 +240,9 @@ class HaClient(
             open
         }
         for (channel in channels) {
-            channel.send(ServerMessage.ConnectionLost(error))
+            // trySend: a channel closed by its run's cleanup after the capture
+            // above must not terminate connection handling.
+            channel.trySend(ServerMessage.ConnectionLost(error))
             channel.close()
         }
         updateState { it.copy(status = AssistStatus.ERROR, error = error) }

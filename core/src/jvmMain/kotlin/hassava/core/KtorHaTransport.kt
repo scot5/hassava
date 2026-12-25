@@ -25,6 +25,10 @@ class KtorHaTransportFactory : HaTransportFactory {
         val session = client.webSocketSession(url)
         return KtorHaTransport(session)
     }
+
+    override fun close() {
+        client.close()
+    }
 }
 
 class KtorHaTransport(private val session: ClientWebSocketSession) : HaTransport {

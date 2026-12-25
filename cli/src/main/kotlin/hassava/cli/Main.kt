@@ -9,6 +9,8 @@ import hassava.core.KtorHaTransportFactory
 import hassava.core.PipelineEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -80,8 +82,9 @@ private fun printInstructions() {
     println("Follow-up questions keep the conversation context.")
 }
 
-private suspend fun runRepl(client: HaClient) {
+private suspend fun CoroutineScope.runRepl(client: HaClient) {
     var conversationId: String? = null
+    var activeQuestion: Job? = null
     var running = true
     while (running) {
         val line = prompt() ?: break
@@ -89,9 +92,21 @@ private suspend fun runRepl(client: HaClient) {
             line.isBlank() -> Unit
             line.trim() == ":quit" -> running = false
             line.trim() == ":cancel" -> client.cancelActiveRun()
-            else -> conversationId = ask(client, line, conversationId)
+            activeQuestion?.isActive == true ->
+                println("HA is still working on the previous question; wait for the reply or type :cancel.")
+            else -> {
+                // Run the question in a child job so the input loop keeps
+                // reading (:cancel and :quit stay reachable during a run).
+                val question = line
+                val previousConversation = conversationId
+                activeQuestion = launch {
+                    conversationId = ask(client, question, previousConversation)
+                }
+            }
         }
     }
+    // :quit or end of input: cancel the active question before the client stops.
+    activeQuestion?.cancelAndJoin()
 }
 
 /** Prints the prompt and reads one line; null on end of input. */
