@@ -32,7 +32,9 @@ internal class DeniedAudioInput : AudioInput {
         throw HaException(HaError.MicPermissionMissing)
     }
 
-    override fun stop() {}
+    override fun stop() {
+        // Nothing to stop: start() always fails before any recording begins.
+    }
 }
 
 /** Scriptable fake speaker: [play] suspends until [finishPlayback] or [stop]. */

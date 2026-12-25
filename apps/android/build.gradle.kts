@@ -18,6 +18,17 @@ android {
     buildFeatures {
         compose = true
     }
+    buildTypes {
+        release {
+            // Sonar kotlin:S7204: obfuscation must be on for release builds.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+        }
+    }
     // JVM 11: the Compose and androidx libraries are built with JVM target 11,
     // and their inline functions cannot be inlined into 1.8 bytecode. Gradle
     // runs on a full JDK (JAVA_HOME, see AGENTS.md): the IntelliJ JBR has no

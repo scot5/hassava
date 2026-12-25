@@ -5,6 +5,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ProducerScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -157,61 +158,8 @@ class HaClient(
         }
         try {
             sendCommand(HaFrame.Text(voiceRunMessage(id, SAMPLE_RATE, conversationId, pipelineId, deviceId)))
-            audioJob = launch {
-                try {
-                    val handlerId = sttReady.await()
-                    audioInput.start().collect { chunk ->
-                        sendCommand(HaFrame.Binary(byteArrayOf(handlerId.toByte()) + chunk))
-                    }
-                    // The handler byte alone marks the end of speech (spec 01).
-                    sendCommand(HaFrame.Binary(byteArrayOf(handlerId.toByte())))
-                    updateState {
-                        if (it.status == AssistStatus.LISTENING) {
-                            it.copy(status = AssistStatus.PROCESSING)
-                        } else {
-                            it
-                        }
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: HaException) {
-                    failVoiceRun(id, e.error, this@channelFlow::send)
-                } catch (e: Exception) {
-                    failVoiceRun(
-                        id,
-                        HaError.PipelineFailure("audio-input", e.message ?: "Audio input failed"),
-                        this@channelFlow::send,
-                    )
-                }
-            }
-            var conversation = conversationId
-            var handlerId: Int? = null
-            var sttStarted = false
-            for (message in messages) {
-                if (message is ServerMessage.Event) {
-                    when (message.event["type"].str()) {
-                        "run-start" -> handlerId = message.event["data"].obj().sttBinaryHandlerId()
-                        "stt-start" -> {
-                            sttStarted = true
-                            if (handlerId == null) {
-                                handlerId = message.event["data"].obj().sttBinaryHandlerId()
-                            }
-                        }
-                        // Playback happens here, not in handleRunMessage, because
-                        // it needs the platform AudioOutput.
-                        "tts-end" -> {
-                            handleTtsEnd(message.event, audioOutput, this::send)
-                            continue
-                        }
-                    }
-                    if (sttStarted && handlerId != null && !sttReady.isCompleted) {
-                        sttReady.complete(handlerId)
-                    }
-                }
-                val progress = handleRunMessage(message, conversation, this::send)
-                conversation = progress.conversationId
-                if (progress.finished) break
-            }
+            audioJob = launchAudioJob(sttReady, audioInput, id, this::send)
+            collectVoiceMessages(messages, sttReady, audioOutput, conversationId, this::send)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -226,6 +174,77 @@ class HaClient(
                 if (activeAudio?.input === audioInput) activeAudio = null
             }
             messages.close()
+        }
+    }
+
+    /**
+     * Streams the microphone to HA once [sttReady] completes with the handler
+     * id; the input flow completing sends the end-of-speech byte. Failures
+     * surface through [sendEvent] and end the run loop.
+     */
+    private fun CoroutineScope.launchAudioJob(
+        sttReady: CompletableDeferred<Int>,
+        audioInput: AudioInput,
+        runId: Int,
+        sendEvent: suspend (PipelineEvent) -> Unit,
+    ): Job = launch {
+        try {
+            val handlerId = sttReady.await()
+            audioInput.start().collect { chunk ->
+                sendCommand(HaFrame.Binary(byteArrayOf(handlerId.toByte()) + chunk))
+            }
+            // The handler byte alone marks the end of speech (spec 01).
+            sendCommand(HaFrame.Binary(byteArrayOf(handlerId.toByte())))
+            updateState {
+                if (it.status == AssistStatus.LISTENING) {
+                    it.copy(status = AssistStatus.PROCESSING)
+                } else {
+                    it
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: HaException) {
+            failVoiceRun(runId, e.error, sendEvent)
+        } catch (e: Exception) {
+            failVoiceRun(
+                runId,
+                HaError.PipelineFailure("audio-input", e.message ?: "Audio input failed"),
+                sendEvent,
+            )
+        }
+    }
+
+    /**
+     * Consumes the run's server messages: gates the audio on stt-start (via
+     * [SttGate]), plays the reply on tts-end, and hands everything else to
+     * [handleRunMessage]. Returns when the run finishes.
+     */
+    private suspend fun ProducerScope<PipelineEvent>.collectVoiceMessages(
+        messages: Channel<ServerMessage>,
+        sttReady: CompletableDeferred<Int>,
+        audioOutput: AudioOutput,
+        conversationId: String?,
+        sendEvent: suspend (PipelineEvent) -> Unit,
+    ) {
+        val gate = SttGate()
+        var conversation = conversationId
+        for (message in messages) {
+            if (message is ServerMessage.Event) {
+                // Playback happens here, not in handleRunMessage, because it
+                // needs the platform AudioOutput.
+                if (message.event["type"].str() == "tts-end") {
+                    handleTtsEnd(message.event, audioOutput, sendEvent)
+                    continue
+                }
+                val handlerId = gate.onEvent(message.event)
+                if (handlerId != null && !sttReady.isCompleted) {
+                    sttReady.complete(handlerId)
+                }
+            }
+            val progress = handleRunMessage(message, conversation, sendEvent)
+            conversation = progress.conversationId
+            if (progress.finished) break
         }
     }
 
@@ -517,3 +536,27 @@ private const val SAMPLE_RATE = 16000
 
 /** The audio endpoints of the active voice run, so cancel and stop can reach them. */
 private class ActiveAudio(val input: AudioInput, val output: AudioOutput)
+
+/**
+ * Tracks the stt-start gate of a voice run: audio may flow once HA has sent
+ * stt-start and the stt binary handler id is known (from run-start's
+ * runner_data on current HA, or the event data on older HA).
+ */
+private class SttGate {
+    private var handlerId: Int? = null
+    private var sttStarted = false
+
+    /** Returns the handler id once audio may flow, null until then. */
+    fun onEvent(event: JsonObject): Int? {
+        when (event["type"].str()) {
+            "run-start" -> handlerId = event["data"].obj().sttBinaryHandlerId() ?: handlerId
+            "stt-start" -> {
+                sttStarted = true
+                if (handlerId == null) {
+                    handlerId = event["data"].obj().sttBinaryHandlerId()
+                }
+            }
+        }
+        return if (sttStarted) handlerId else null
+    }
+}

@@ -1,6 +1,7 @@
 package hassava.app
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioFormat
@@ -11,6 +12,7 @@ import hassava.core.AudioInput
 import hassava.core.HaError
 import hassava.core.HaException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.ProducerScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
@@ -32,48 +34,75 @@ class AndroidAudioInput(private val context: Context) : AudioInput {
     }
 
     override fun start(): Flow<ByteArray> = channelFlow {
+        requirePermission()
+        // The button was released before recording could start: complete
+        // immediately so the run still sends its end-of-speech byte.
+        val s = beginSession() ?: return@channelFlow
+        val recorder = openRecorder()
+        try {
+            recorder.startRecording()
+            recordLoop(recorder, s)
+        } finally {
+            endSession(s, recorder)
+        }
+    }.flowOn(Dispatchers.IO)
+
+    /** Throws when the microphone permission is missing (spec 01 error). */
+    private fun requirePermission() {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
         ) {
             throw HaException(HaError.MicPermissionMissing)
         }
-        val s = Session()
-        synchronized(lock) {
-            // The button was released before recording could start: complete
-            // immediately so the run still sends its end-of-speech byte.
-            if (pendingStops > 0) {
-                pendingStops--
-                return@channelFlow
-            }
-            session = s
+    }
+
+    /** Registers a new session, or returns null when a stop arrived first. */
+    private fun beginSession(): Session? = synchronized(lock) {
+        if (pendingStops > 0) {
+            pendingStops--
+            null
+        } else {
+            Session().also { session = it }
         }
+    }
+
+    /**
+     * Opens the recorder. Callers must have passed [requirePermission]
+     * first; the annotation keeps lint's permission dataflow happy now that
+     * the check and the constructor live in separate functions.
+     */
+    @SuppressLint("MissingPermission")
+    private fun openRecorder(): AudioRecord {
         val minBuffer = AudioRecord.getMinBufferSize(RATE, CHANNEL, ENCODING)
-        val recorder = AudioRecord(
+        return AudioRecord(
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
             RATE,
             CHANNEL,
             ENCODING,
             maxOf(minBuffer, CHUNK_BYTES * 2),
         )
-        try {
-            recorder.startRecording()
-            val buffer = ByteArray(CHUNK_BYTES)
-            while (isActive && !s.stopped) {
-                val read = recorder.read(buffer, 0, buffer.size)
-                if (read > 0) send(buffer.copyOf(read))
-            }
-        } finally {
-            synchronized(lock) {
-                if (session === s) session = null
-            }
-            try {
-                recorder.stop()
-            } catch (_: Exception) {
-                // Already stopped; nothing left to release but the recorder.
-            }
-            recorder.release()
+    }
+
+    /** Reads PCM chunks until the session is stopped or the flow is cancelled. */
+    private suspend fun ProducerScope<ByteArray>.recordLoop(recorder: AudioRecord, s: Session) {
+        val buffer = ByteArray(CHUNK_BYTES)
+        while (isActive && !s.stopped) {
+            val read = recorder.read(buffer, 0, buffer.size)
+            if (read > 0) send(buffer.copyOf(read))
         }
-    }.flowOn(Dispatchers.IO)
+    }
+
+    private fun endSession(s: Session, recorder: AudioRecord) {
+        synchronized(lock) {
+            if (session === s) session = null
+        }
+        try {
+            recorder.stop()
+        } catch (_: Exception) {
+            // Already stopped; nothing left to release but the recorder.
+        }
+        recorder.release()
+    }
 
     override fun stop() {
         synchronized(lock) {

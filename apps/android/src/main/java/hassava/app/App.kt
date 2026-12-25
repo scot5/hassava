@@ -67,7 +67,7 @@ private fun SettingsScreen(state: UiState, viewModel: AppViewModel) {
                 value = state.url,
                 onValueChange = viewModel::updateUrl,
                 label = { Text("HA URL") },
-                placeholder = { Text("http://homeassistant.local:8123") },
+                placeholder = { Text("homeassistant.local:8123") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
