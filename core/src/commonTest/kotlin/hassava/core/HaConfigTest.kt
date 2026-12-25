@@ -84,11 +84,17 @@ class HaConfigTest {
             "http://homeassistant.local:8123/api/tts_proxy/abc.mp3",
             local.resolveUrl("api/tts_proxy/abc.mp3"),
         )
-        // Absolute URLs pass through unchanged.
-        assertEquals("https://cdn.example.com/a.mp3", local.resolveUrl("https://cdn.example.com/a.mp3"))
+        // Absolute URLs are accepted only on the configured origin.
+        assertEquals(
+            "http://homeassistant.local:8123/api/tts_proxy/abc.mp3",
+            local.resolveUrl("http://homeassistant.local:8123/api/tts_proxy/abc.mp3"),
+        )
+        assertNull(local.resolveUrl("https://cdn.example.com/a.mp3"))
+        assertNull(local.resolveUrl("http://homeassistant.local:8123.evil.com/a.mp3"))
         val remote = HaConfig("https://ha.example.com", "token")
         assertEquals("https://ha.example.com", remote.httpBaseUrl)
         assertEquals("https://ha.example.com/api/tts_proxy/x.flac", remote.resolveUrl("/api/tts_proxy/x.flac"))
+        assertNull(remote.resolveUrl("http://ha.example.com/api/tts_proxy/x.flac"))
     }
 
     @Test

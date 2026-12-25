@@ -27,6 +27,15 @@ class AndroidSecureStore(context: Context) : SecureStore {
         prefs.edit { putString(key, value) }
     }
 
+    override suspend fun putAll(values: Map<String, String>) {
+        // One edit commits the whole profile atomically.
+        prefs.edit {
+            for ((key, value) in values) {
+                putString(key, value)
+            }
+        }
+    }
+
     override suspend fun delete(key: String) {
         prefs.edit { remove(key) }
     }

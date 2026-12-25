@@ -8,6 +8,9 @@ import kotlinx.coroutines.flow.Flow
  * until [stop] is called, then completes; completing the flow marks the end
  * of speech. Implementations throw [HaException] with
  * [HaError.MicPermissionMissing] when the microphone permission is missing.
+ * Use a fresh instance per run: starting a run retires the previous run's
+ * endpoints, and sharing one instance between runs would let that retirement
+ * stop the new run's recording.
  */
 interface AudioInput {
     fun start(): Flow<ByteArray>
@@ -31,4 +34,16 @@ interface SecureStore {
     suspend fun get(key: String): String?
     suspend fun put(key: String, value: String)
     suspend fun delete(key: String)
+
+    /**
+     * Stores several keys as one committed profile (for example the HA URL
+     * together with its token), so a partial write cannot pair a new endpoint
+     * with an old credential. The default stores them one by one; platforms
+     * with atomic multi-key writes override this.
+     */
+    suspend fun putAll(values: Map<String, String>) {
+        for ((key, value) in values) {
+            put(key, value)
+        }
+    }
 }

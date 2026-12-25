@@ -14,7 +14,7 @@ Shared Kotlin Multiplatform module. No UI and no direct platform calls. Targets:
 - HA WebSocket API over `wss://`. Allow `ws://` only for local addresses, with a warning. Local means: `localhost`, `.local` names, the loopback literals (`127.0.0.0/8`, `::1`) and complete RFC 1918 IPv4 literals (`10/8`, `172.16/12`, `192.168/16`). A DNS name that merely starts with a range prefix is not local, and URLs with userinfo (`user:password@host`) are rejected, so the local-only check always sees the real destination host.
 - Sign in through HA's OAuth flow. A long-lived token is acceptable for early development only.
 - Store tokens in the platform's secure storage, never in plain files or logs.
-- Early development (milestone 2 app): the app takes the HA URL and a long-lived token in a settings screen and keeps them in the platform's secure storage (Android: EncryptedSharedPreferences, see `apps/android`). OAuth sign-in replaces the long-lived token later.
+- Early development (milestone 2 app): the app takes the HA URL and a long-lived token in a settings screen and keeps them in the platform's secure storage (Android: EncryptedSharedPreferences, see `apps/android`), written as one committed profile so a partial write cannot pair a new endpoint with an old token. OAuth sign-in replaces the long-lived token later.
 - Support a local and a remote URL and pick whichever is reachable.
 - Reconnect automatically with increasing delay, then register again.
 
@@ -33,7 +33,7 @@ Start a run with `assist_pipeline/run`:
 - Pass `conversation_id` to continue a conversation.
 - Pass `device_id` (from HA's device registry) so HA knows which client is asking. "This device" depends on it.
 - Let the user pick a pipeline; default to HA's preferred one.
-- Play the audio URL from `tts-end`, resolved against the current HA URL.
+- Play the audio URL from `tts-end`, resolved against the current HA URL. Absolute URLs are accepted only on the configured HA origin; URLs to other origins are refused, so a reply cannot send audio or data to a different host.
 
 ## State machine
 
@@ -45,6 +45,7 @@ Disconnected -> Idle -> Listening -> Processing -> Speaking -> Idle
 - Expose as a `StateFlow` with transcript, reply text, card and error.
 - Cancel works from every active state. Cancelling an Assist run sends `unsubscribe_events` (a fresh command id, the run id as `subscription`) and returns to Idle without waiting for HA to acknowledge the cancellation. Decision 2026-12-25: fire-and-forget for now; waiting for the acknowledgment before returning to Idle is tracked as a follow-up issue.
 - Starting to talk while a reply is playing stops playback.
+- One run at a time: starting a run retires any active run — HA is unsubscribed for it, its audio endpoints stop, and its late events no longer touch the shared state. Cancel retires the run the same way, so a queued reply cannot start playback after Cancel returns. A run that ends without HA confirming it (microphone failure, collector gone) is unsubscribed so HA does not wait for audio until its pipeline timeout.
 
 ## Platform interfaces
 

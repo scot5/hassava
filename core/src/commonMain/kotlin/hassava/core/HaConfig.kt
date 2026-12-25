@@ -66,11 +66,18 @@ class HaConfig(url: String, val token: String) {
             .substringBefore('/')
     }
 
-    /** Resolves a possibly relative URL from HA (for example the tts-end audio
-     * URL) against this instance. Absolute URLs pass through unchanged. */
-    fun resolveUrl(url: String): String =
-        if (url.startsWith(HTTP) || url.startsWith(HTTPS)) url
-        else httpBaseUrl + if (url.startsWith("/")) url else "/$url"
+    /**
+     * Resolves a possibly relative URL from HA (for example the tts-end audio
+     * URL) against this instance. Relative URLs inherit this origin. Absolute
+     * URLs are accepted only on this instance's own origin — otherwise null,
+     * so a reply URL cannot send audio or data to a different host.
+     */
+    fun resolveUrl(url: String): String? {
+        if (url.startsWith(HTTP) || url.startsWith(HTTPS)) {
+            return if (url == httpBaseUrl || url.startsWith("$httpBaseUrl/")) url else null
+        }
+        return httpBaseUrl + if (url.startsWith("/")) url else "/$url"
+    }
 }
 
 private fun isLocalHost(host: String): Boolean {

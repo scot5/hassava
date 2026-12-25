@@ -138,13 +138,14 @@ private fun TalkScreen(state: UiState, viewModel: AppViewModel) {
                     else -> "Hold to talk"
                 },
                 onPress = {
-                    if (busy) {
-                        false
-                    } else if (ContextCompat.checkSelfPermission(
+                    if (ContextCompat.checkSelfPermission(
                             context,
                             Manifest.permission.RECORD_AUDIO,
                         ) == PackageManager.PERMISSION_GRANTED
                     ) {
+                        // Admission (idle, speaking-interrupt, disconnected)
+                        // is decided in the ViewModel, which owns the run
+                        // identity.
                         viewModel.startTalking()
                     } else {
                         permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -176,8 +177,13 @@ private fun HoldToTalkButton(label: String, onPress: () -> Boolean, onRelease: (
                 awaitEachGesture {
                     awaitFirstDown()
                     val started = pressState()
-                    waitForUpOrCancellation()
-                    if (started) releaseState()
+                    try {
+                        waitForUpOrCancellation()
+                    } finally {
+                        // Also on cancellation (for example the screen leaving
+                        // composition): the microphone must not keep recording.
+                        if (started) releaseState()
+                    }
                 }
             },
         contentAlignment = Alignment.Center,

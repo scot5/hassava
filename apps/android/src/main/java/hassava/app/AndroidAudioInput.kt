@@ -30,7 +30,9 @@ class AndroidAudioInput(private val context: Context) : AudioInput {
     private var pendingStops = 0
 
     private class Session {
-        var stopped = false
+        // Written by stop() on the main thread, read by recordLoop() on the IO
+        // dispatcher: volatile so the recording thread observes the stop.
+        @Volatile var stopped = false
     }
 
     override fun start(): Flow<ByteArray> = channelFlow {
@@ -88,6 +90,12 @@ class AndroidAudioInput(private val context: Context) : AudioInput {
         val buffer = ByteArray(CHUNK_BYTES)
         while (isActive && !s.stopped) {
             val read = recorder.read(buffer, 0, buffer.size)
+            if (read < 0) {
+                // ERROR_DEAD_OBJECT and friends: the recorder is unusable.
+                // Throw so the run reports an audio-input failure and the
+                // finally block releases the recorder.
+                throw IllegalStateException("AudioRecord.read failed: $read")
+            }
             if (read > 0) send(buffer.copyOf(read))
         }
     }

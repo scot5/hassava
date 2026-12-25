@@ -48,6 +48,7 @@ class HaClient(
     private val pending = mutableMapOf<Int, Channel<ServerMessage>>()
     private val activeRuns = mutableSetOf<Int>()
     private var activeAudio: ActiveAudio? = null
+    private var currentRunId: Int? = null
     private var connectionJob: Job? = null
 
     /** Starts the connection loop: connect, authenticate, reconnect with backoff. */
@@ -67,6 +68,7 @@ class HaClient(
                 if (!connectSignal.isCompleted) {
                     connectSignal.completeExceptionally(CancellationException("HaClient stopped"))
                 }
+                currentRunId = null
                 val open = pending.values.toList()
                 pending.clear()
                 activeRuns.clear()
@@ -96,30 +98,30 @@ class HaClient(
         awaitConnected()
         val id = mutex.withLock { ++lastCommandId }
         val messages = Channel<ServerMessage>(Channel.UNLIMITED)
-        mutex.withLock {
-            pending[id] = messages
-            activeRuns.add(id)
-        }
+        beginRun(id, messages, null)
         updateState { it.copy(status = AssistStatus.PROCESSING, transcript = text, error = null) }
+        var completed = false
         try {
             sendCommand(HaFrame.Text(runMessage(id, text, conversationId, pipelineId, deviceId)))
             var conversation = conversationId
             for (message in messages) {
-                val progress = handleRunMessage(message, conversation, this::send)
+                // A newer run or a cancel retire this one: stop processing,
+                // so late events cannot touch the shared state.
+                if (mutex.withLock { currentRunId != id }) break
+                val progress = handleRunMessage(id, message, conversation, this::send)
                 conversation = progress.conversationId
-                if (progress.finished) break
+                if (progress.finished) {
+                    completed = true
+                    break
+                }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             send(PipelineEvent.ConnectionLost)
-            updateState { it.copy(status = AssistStatus.ERROR, error = HaError.Unreachable) }
+            updateStateIfCurrent(id) { it.copy(status = AssistStatus.ERROR, error = HaError.Unreachable) }
         } finally {
-            mutex.withLock {
-                pending.remove(id)
-                activeRuns.remove(id)
-            }
-            messages.close()
+            finishRun(id, messages, completed)
         }
     }
 
@@ -141,39 +143,31 @@ class HaClient(
         deviceId: String? = null,
     ): Flow<PipelineEvent> = channelFlow {
         awaitConnected()
-        // Starting to talk while a reply is playing stops playback (spec 01).
-        stopActiveAudio()
         val id = mutex.withLock { ++lastCommandId }
         val messages = Channel<ServerMessage>(Channel.UNLIMITED)
-        mutex.withLock {
-            pending[id] = messages
-            activeRuns.add(id)
-            activeAudio = ActiveAudio(audioInput, audioOutput)
-        }
+        // Starting a run retires any active run, which stops a playing reply
+        // (spec 01: starting to talk stops playback).
+        beginRun(id, messages, ActiveAudio(audioInput, audioOutput))
         // Completed with the handler id once HA is ready to receive audio.
         val sttReady = CompletableDeferred<Int>()
         var audioJob: Job? = null
-        updateState {
+        updateStateIfCurrent(id) {
             it.copy(status = AssistStatus.LISTENING, transcript = null, replyText = null, error = null)
         }
+        var completed = false
         try {
             sendCommand(HaFrame.Text(voiceRunMessage(id, SAMPLE_RATE, conversationId, pipelineId, deviceId)))
             audioJob = launchAudioJob(sttReady, audioInput, id, this::send)
-            collectVoiceMessages(messages, sttReady, audioOutput, conversationId, this::send)
+            completed = collectVoiceMessages(id, messages, sttReady, audioOutput, conversationId, this::send)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             send(PipelineEvent.ConnectionLost)
-            updateState { it.copy(status = AssistStatus.ERROR, error = HaError.Unreachable) }
+            updateStateIfCurrent(id) { it.copy(status = AssistStatus.ERROR, error = HaError.Unreachable) }
         } finally {
             audioJob?.cancel()
             audioInput.stop()
-            mutex.withLock {
-                pending.remove(id)
-                activeRuns.remove(id)
-                if (activeAudio?.input === audioInput) activeAudio = null
-            }
-            messages.close()
+            finishRun(id, messages, completed)
         }
     }
 
@@ -195,7 +189,7 @@ class HaClient(
             }
             // The handler byte alone marks the end of speech (spec 01).
             sendCommand(HaFrame.Binary(byteArrayOf(handlerId.toByte())))
-            updateState {
+            updateStateIfCurrent(runId) {
                 if (it.status == AssistStatus.LISTENING) {
                     it.copy(status = AssistStatus.PROCESSING)
                 } else {
@@ -218,23 +212,28 @@ class HaClient(
     /**
      * Consumes the run's server messages: gates the audio on stt-start (via
      * [SttGate]), plays the reply on tts-end, and hands everything else to
-     * [handleRunMessage]. Returns when the run finishes.
+     * [handleRunMessage]. Returns true when the run finished normally (run-end
+     * or an error from HA); false when it was retired, cancelled or lost.
      */
     private suspend fun ProducerScope<PipelineEvent>.collectVoiceMessages(
+        runId: Int,
         messages: Channel<ServerMessage>,
         sttReady: CompletableDeferred<Int>,
         audioOutput: AudioOutput,
         conversationId: String?,
         sendEvent: suspend (PipelineEvent) -> Unit,
-    ) {
+    ): Boolean {
         val gate = SttGate()
         var conversation = conversationId
         for (message in messages) {
+            // A newer run or a cancel retire this one: stop processing, so a
+            // queued tts-end cannot start playback after the cancel returned.
+            if (mutex.withLock { currentRunId != runId }) return false
             if (message is ServerMessage.Event) {
                 // Playback happens here, not in handleRunMessage, because it
                 // needs the platform AudioOutput.
                 if (message.event["type"].str() == "tts-end") {
-                    handleTtsEnd(message.event, audioOutput, sendEvent)
+                    handleTtsEnd(runId, message.event, audioOutput, sendEvent)
                     continue
                 }
                 val handlerId = gate.onEvent(message.event)
@@ -242,27 +241,31 @@ class HaClient(
                     sttReady.complete(handlerId)
                 }
             }
-            val progress = handleRunMessage(message, conversation, sendEvent)
+            val progress = handleRunMessage(runId, message, conversation, sendEvent)
             conversation = progress.conversationId
-            if (progress.finished) break
+            if (progress.finished) return true
         }
+        return false
     }
 
     /** Cancels every active pipeline run; HA stops the run on unsubscribe. */
     fun cancelActiveRun() {
         scope.launch {
+            // Retire the runs first: their loops stop at the currency check,
+            // so a queued tts-end cannot start playback after this returns.
+            val (ids, audio) = mutex.withLock {
+                val list = activeRuns.toList()
+                val a = activeAudio
+                activeRuns.clear()
+                activeAudio = null
+                currentRunId = null
+                list to a
+            }
             // Cancelling stops both recording and playback (spec 01).
-            stopActiveAudio()
-            val ids = mutex.withLock { activeRuns.toList() }
+            audio?.input?.stop()
+            audio?.output?.stop()
             for (id in ids) {
-                // unsubscribe_events needs its own fresh command id; the run id
-                // goes in the "subscription" field.
-                val commandId = mutex.withLock { ++lastCommandId }
-                try {
-                    sendCommand(HaFrame.Text(unsubscribeMessage(commandId, id)))
-                } catch (_: Exception) {
-                    // Socket already dead; the connection loop handles the rest.
-                }
+                unsubscribe(id)
                 mutex.withLock { pending[id] }?.close()
             }
             updateState {
@@ -275,6 +278,74 @@ class HaClient(
                     it
                 }
             }
+        }
+    }
+
+    /**
+     * Registers a run as the current one, retiring every previous run: their
+     * message loops stop at the currency check, their audio endpoints stop,
+     * and HA is asked to unsubscribe them. One run at a time (spec 01).
+     */
+    private suspend fun beginRun(id: Int, messages: Channel<ServerMessage>, audio: ActiveAudio?) {
+        val (retired, oldAudio) = mutex.withLock {
+            val old = activeRuns.toList()
+            val previous = activeAudio
+            activeRuns.clear()
+            activeRuns.add(id)
+            currentRunId = id
+            pending[id] = messages
+            activeAudio = audio
+            old to previous
+        }
+        oldAudio?.let { old ->
+            // Stop only endpoints the new run does not share; a caller that
+            // reuses one instance across runs must not have its new recording
+            // stopped by the retirement.
+            if (old.input !== audio?.input) old.input.stop()
+            if (old.output !== audio?.output) old.output.stop()
+        }
+        for (oldId in retired) {
+            unsubscribe(oldId)
+            mutex.withLock { pending[oldId] }?.close()
+        }
+    }
+
+    /**
+     * Cleans up a finished run. When the run ended without HA confirming it
+     * (microphone failure, collector gone) and HA still considers it active,
+     * unsubscribe so HA does not wait for audio until its pipeline timeout.
+     */
+    private suspend fun finishRun(id: Int, messages: Channel<ServerMessage>, completed: Boolean) {
+        val stillActive = mutex.withLock {
+            pending.remove(id)
+            val active = id in activeRuns
+            activeRuns.remove(id)
+            if (currentRunId == id) currentRunId = null
+            if (activeRuns.isEmpty()) activeAudio = null
+            active
+        }
+        if (!completed && stillActive) {
+            unsubscribe(id)
+        }
+        messages.close()
+    }
+
+    /** Best-effort unsubscribe of a run; HA stops the run on unsubscribe_events. */
+    private suspend fun unsubscribe(runId: Int) {
+        // unsubscribe_events needs its own fresh command id; the run id goes
+        // in the "subscription" field.
+        val commandId = mutex.withLock { ++lastCommandId }
+        try {
+            sendCommand(HaFrame.Text(unsubscribeMessage(commandId, runId)))
+        } catch (_: Exception) {
+            // Socket already dead; the connection loop handles the rest.
+        }
+    }
+
+    /** Updates the shared state only while [id] is the current run. */
+    private suspend fun updateStateIfCurrent(id: Int, transform: (AssistState) -> AssistState) {
+        if (mutex.withLock { currentRunId == id }) {
+            updateState(transform)
         }
     }
 
@@ -419,6 +490,7 @@ class HaClient(
     /**
      * Fails a voice run from the audio coroutine (for example a missing
      * microphone permission): surfaces the error and ends the run loop.
+     * [finishRun] unsubscribes HA for the unfinished run.
      */
     private suspend fun failVoiceRun(
         id: Int,
@@ -432,13 +504,14 @@ class HaClient(
             else -> "audio-input"
         }
         sendEvent(PipelineEvent.Failed(code, error.toString()))
-        updateState { it.copy(status = AssistStatus.ERROR, error = error) }
-        // Closing the run channel ends the run loop; HA stops the run on unsubscribe.
+        updateStateIfCurrent(id) { it.copy(status = AssistStatus.ERROR, error = error) }
+        // Closing the run channel ends the run loop.
         mutex.withLock { pending[id] }?.close()
     }
 
     /** Plays the tts-end audio URL through [audioOutput], resolved against the HA URL. */
     private suspend fun handleTtsEnd(
+        runId: Int,
         event: JsonObject,
         audioOutput: AudioOutput,
         sendEvent: suspend (PipelineEvent) -> Unit,
@@ -446,8 +519,19 @@ class HaClient(
         val parsed = parsePipelineEvent(event) as? PipelineEvent.TtsAudioReady ?: return
         if (parsed.url.isEmpty()) return
         val url = config.resolveUrl(parsed.url)
+        if (url == null) {
+            // Absolute URL outside the configured HA origin: refuse it rather
+            // than send the reply (and any data in the URL) to another host.
+            val failure = HaError.PipelineFailure(
+                "tts-url-refused",
+                "Refusing a playback URL outside the Home Assistant origin",
+            )
+            sendEvent(PipelineEvent.Failed(failure.code, failure.message))
+            updateStateIfCurrent(runId) { it.copy(status = AssistStatus.ERROR, error = failure) }
+            return
+        }
         sendEvent(PipelineEvent.TtsAudioReady(url, parsed.mimeType))
-        updateState { it.copy(status = AssistStatus.SPEAKING) }
+        updateStateIfCurrent(runId) { it.copy(status = AssistStatus.SPEAKING) }
         try {
             audioOutput.play(url)
         } catch (e: CancellationException) {
@@ -455,7 +539,7 @@ class HaClient(
         } catch (e: Exception) {
             val failure = HaError.PipelineFailure("tts-playback", e.message ?: "Playback failed")
             sendEvent(PipelineEvent.Failed(failure.code, failure.message))
-            updateState { it.copy(status = AssistStatus.ERROR, error = failure) }
+            updateStateIfCurrent(runId) { it.copy(status = AssistStatus.ERROR, error = failure) }
         }
     }
 
@@ -464,22 +548,24 @@ class HaClient(
 
     /** Handles one server message of an active run; [RunProgress.finished] stops the run loop. */
     private suspend fun handleRunMessage(
+        runId: Int,
         message: ServerMessage,
         conversationId: String?,
         sendEvent: suspend (PipelineEvent) -> Unit,
     ): RunProgress = when (message) {
         is ServerMessage.ConnectionLost -> {
             sendEvent(PipelineEvent.ConnectionLost)
-            updateState { it.copy(status = AssistStatus.ERROR, error = message.error) }
+            updateStateIfCurrent(runId) { it.copy(status = AssistStatus.ERROR, error = message.error) }
             RunProgress(conversationId, finished = true)
         }
-        is ServerMessage.Result -> RunProgress(conversationId, handleRunResult(message, sendEvent))
-        is ServerMessage.Event -> handleRunEvent(message.event, conversationId, sendEvent)
+        is ServerMessage.Result -> RunProgress(conversationId, handleRunResult(runId, message, sendEvent))
+        is ServerMessage.Event -> handleRunEvent(runId, message.event, conversationId, sendEvent)
         else -> RunProgress(conversationId, finished = false)
     }
 
     /** Handles the result confirmation of a run command; returns true when the run is over. */
     private suspend fun handleRunResult(
+        runId: Int,
         message: ServerMessage.Result,
         sendEvent: suspend (PipelineEvent) -> Unit,
     ): Boolean {
@@ -489,12 +575,13 @@ class HaClient(
             message.errorMessage ?: "Unknown error",
         )
         sendEvent(PipelineEvent.Failed(failure.code, failure.message))
-        updateState { it.copy(status = AssistStatus.ERROR, error = failure) }
+        updateStateIfCurrent(runId) { it.copy(status = AssistStatus.ERROR, error = failure) }
         return true
     }
 
     /** Handles one pipeline event; returns the updated conversation and whether the run is over. */
     private suspend fun handleRunEvent(
+        runId: Int,
         event: JsonObject,
         conversationId: String?,
         sendEvent: suspend (PipelineEvent) -> Unit,
@@ -505,15 +592,15 @@ class HaClient(
         sendEvent(parsed)
         return when (parsed) {
             is PipelineEvent.ReplyReceived -> {
-                updateState { it.copy(replyText = parsed.text) }
+                updateStateIfCurrent(runId) { it.copy(replyText = parsed.text) }
                 RunProgress(conversation, finished = false)
             }
             is PipelineEvent.TranscriptReceived -> {
-                updateState { it.copy(transcript = parsed.text) }
+                updateStateIfCurrent(runId) { it.copy(transcript = parsed.text) }
                 RunProgress(conversation, finished = false)
             }
             is PipelineEvent.RunFinished -> {
-                updateState { it.copy(status = AssistStatus.IDLE) }
+                updateStateIfCurrent(runId) { it.copy(status = AssistStatus.IDLE) }
                 RunProgress(conversation, finished = true)
             }
             is PipelineEvent.Failed -> {
@@ -523,7 +610,7 @@ class HaClient(
                 } else {
                     HaError.PipelineFailure(parsed.code, parsed.message)
                 }
-                updateState { it.copy(status = AssistStatus.ERROR, error = error) }
+                updateStateIfCurrent(runId) { it.copy(status = AssistStatus.ERROR, error = error) }
                 RunProgress(conversation, finished = true)
             }
             else -> RunProgress(conversation, finished = false)

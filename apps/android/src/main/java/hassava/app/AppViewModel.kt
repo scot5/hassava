@@ -4,6 +4,7 @@ import android.content.Context
 import hassava.core.AssistStatus
 import hassava.core.HaClient
 import hassava.core.HaConfig
+import hassava.core.HaException
 import hassava.core.HaTransportFactory
 import hassava.core.OkHttpHaTransportFactory
 import hassava.core.PipelineEvent
@@ -38,20 +39,25 @@ data class UiState(
  * previous run.
  */
 class AppViewModel(
-    context: Context,
+    private val context: Context,
     private val scope: CoroutineScope,
     private val store: SecureStore = AndroidSecureStore(context),
     private val transportFactory: () -> HaTransportFactory = { OkHttpHaTransportFactory() },
 ) {
-    private val audioInput = AndroidAudioInput(context)
-    private val audioOutput = AndroidAudioOutput()
-
     private val _uiState = MutableStateFlow(UiState())
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
 
     private var client: HaClient? = null
     private var stateJob: Job? = null
     private var conversationId: String? = null
+
+    /**
+     * The microphone of the run currently accepted from the hold gesture, or
+     * null when no run is active. Each run gets fresh audio endpoints (spec 01
+     * AudioInput contract), and this identity keeps gesture acceptance,
+     * release and cleanup scoped to the same run.
+     */
+    private var currentInput: AndroidAudioInput? = null
 
     init {
         scope.launch {
@@ -60,8 +66,11 @@ class AppViewModel(
             _uiState.update { it.copy(url = url ?: "", token = token ?: "") }
             if (!url.isNullOrBlank() && !token.isNullOrBlank()) {
                 try {
-                    startClient(HaConfig(url, token))
-                    _uiState.update { it.copy(screen = Screen.TALK) }
+                    val config = HaConfig(url, token)
+                    startClient(config)
+                    _uiState.update {
+                        it.copy(screen = Screen.TALK, warning = config.insecureWarning)
+                    }
                 } catch (e: IllegalArgumentException) {
                     _uiState.update { it.copy(settingsError = e.message) }
                 }
@@ -85,14 +94,17 @@ class AppViewModel(
                 _uiState.update { it.copy(settingsError = e.message) }
                 return@launch
             }
-            store.put(KEY_URL, url)
-            store.put(KEY_TOKEN, token)
+            // One committed profile: the endpoint and its credential are
+            // stored together, never as two separate writes.
+            store.putAll(mapOf(KEY_URL to url, KEY_TOKEN to token))
             startClient(config)
             _uiState.update {
                 it.copy(
                     screen = Screen.TALK,
                     settingsError = null,
                     warning = config.insecureWarning,
+                    url = url,
+                    token = token,
                 )
             }
         }
@@ -102,26 +114,38 @@ class AppViewModel(
      * Hold-to-talk: starts a voice run and returns true when one started.
      * [stopTalking] (button released) completes the audio flow, which sends
      * the end-of-speech byte; the run then continues to the spoken reply.
+     * Pressing while a reply plays interrupts it (spec 01); pressing while
+     * disconnected or while another run is active is refused, so runs cannot
+     * accumulate while the connection waits.
      */
     fun startTalking(): Boolean {
         val c = client ?: return false
-        if (isBusy(_uiState.value.status)) return false
-        // A stop left over from a previous run must not cut this run short.
-        audioInput.clearPendingStops()
+        if (currentInput != null) return false
+        if (_uiState.value.status == AssistStatus.DISCONNECTED) return false
+        val input = AndroidAudioInput(context)
+        currentInput = input
         scope.launch {
-            c.runVoice(audioInput, audioOutput, conversationId).collect { event ->
-                when (event) {
-                    is PipelineEvent.RunStarted -> conversationId = event.conversationId
-                    is PipelineEvent.ReplyReceived -> conversationId = event.conversationId
-                    else -> Unit
+            try {
+                c.runVoice(input, AndroidAudioOutput(), conversationId).collect { event ->
+                    when (event) {
+                        is PipelineEvent.RunStarted -> conversationId = event.conversationId
+                        is PipelineEvent.ReplyReceived -> conversationId = event.conversationId
+                        else -> Unit
+                    }
                 }
+            } catch (e: HaException) {
+                // Expected connection failures (for example login expired);
+                // the core state already carries the error.
+                _uiState.update { it.copy(error = e.error.toString()) }
+            } finally {
+                if (currentInput === input) currentInput = null
             }
         }
         return true
     }
 
     fun stopTalking() {
-        audioInput.stop()
+        currentInput?.stop()
     }
 
     fun cancel() {
@@ -157,10 +181,5 @@ class AppViewModel(
     private companion object {
         const val KEY_URL = "ha_url"
         const val KEY_TOKEN = "ha_token"
-
-        fun isBusy(status: AssistStatus): Boolean =
-            status == AssistStatus.LISTENING ||
-                status == AssistStatus.PROCESSING ||
-                status == AssistStatus.SPEAKING
     }
 }
