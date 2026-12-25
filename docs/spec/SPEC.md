@@ -16,6 +16,7 @@ A voice assistant client for Home Assistant (HA). HA stays the brain: it runs sp
 | `03-cards.md` | Card format, rendering, casting |
 | `04-satellite-display.md` | ESP microphone paired with a Nest Hub |
 | `05-one-off-automations.md` | One-off automations created by voice (designed, after milestone 4) |
+| `06-chat-ui.md` | Chat UI: session-only thread, typed input, clear (phone and tablet) |
 
 ## Architecture
 
@@ -69,6 +70,7 @@ docs/spec/        these specs
 - [x] V Push-to-talk with streamed audio
 - [x] V Spoken reply and on-screen transcript
 - [ ] V Typed input as an alternative
+- [ ] V Chat UI: one session-only thread with a clear action, see `06-chat-ui.md`
 - [x] V Follow-up questions in the same conversation
 - [x] V Cancel or interrupt a reply
 - [x] V English and Dutch, through the existing assistant

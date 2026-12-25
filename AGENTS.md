@@ -19,7 +19,7 @@ Work follows the milestones in SPEC.md, in order. The project starts at mileston
 | Companion integration in HA (Python) | `integration` | [02-device-control.md](docs/spec/02-device-control.md) § Companion integration, plus 03 or 04 for cards and pairs |
 | Card format, templates, rendering | `cards` | [03-cards.md](docs/spec/03-cards.md) |
 | ESP microphone, Nest Hub, casting | `satellite` | [04-satellite-display.md](docs/spec/04-satellite-display.md) |
-| Phone, tablet and desktop UI | `app` | [SPEC.md](docs/spec/SPEC.md), and 01 § State machine |
+| Phone, tablet and desktop UI | `app` | [SPEC.md](docs/spec/SPEC.md), 01 § State machine, and [06](docs/spec/06-chat-ui.md) |
 | Builds, tests, CI, scripts, skills | `tooling` | This file |
 
 **Keep the spec in sync.** If the code needs to differ from the spec, change the spec in the same commit and say why in the commit message. If a spec point is ambiguous, ask instead of guessing, and record the answer in the spec.

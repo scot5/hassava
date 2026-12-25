@@ -1,0 +1,55 @@
+# Chat UI
+
+Status: decided with the owner on 2026-12-25. Replaces the bare milestone 2
+talk screen on phone and tablet. Area: `app`.
+
+The chat thread is the main screen of the app. It is built to host the cards
+of spec 03 later: each reply can carry a card rendered as a thread item.
+
+## Decisions
+
+- **One continuous thread.** Everything goes into a single thread per app
+  session; there are no separate conversation threads to switch between.
+- **Session-only history.** The thread lives in memory and is deleted when
+  the app closes. Nothing is written to disk; HA already sees every
+  transcript because it runs the pipeline.
+- **Clear action.** A clear button empties the thread and starts a fresh HA
+  `conversation_id`, so the next message has no follow-up context. A voice
+  command ("clear the conversation") should do the same later, through an
+  integration tool like `control_client` (spec 02); the button is in scope
+  now, the voice path is not.
+- **Typed input.** A message field next to the hold-to-talk button; typed
+  messages appear in the thread like spoken ones (SPEC.md capability
+  "Typed input as an alternative"). The core already supports typed runs
+  (`start_stage` `intent`, spec 01).
+
+## Layout
+
+- Message list: the user's messages (spoken transcript or typed text) and
+  the assistant's replies as chat bubbles; the run status (Listening,
+  Processing, Speaking) shows as a transient line, and errors appear in the
+  thread.
+- Input bar at the bottom: hold-to-talk button and the text field with a
+  send action.
+- Cancel stays reachable in every active state (spec 01 § State machine),
+  and the hold button must not move while a gesture is in progress — the
+  milestone 2 lesson.
+
+## Behaviour
+
+- Follow-up questions keep the HA `conversation_id` until the thread is
+  cleared.
+- Starting to talk while a reply is playing stops playback (spec 01 § State
+  machine).
+- The thread survives rotation (shares the fix with issue #6); it does not
+  survive process death — session-only means session-only.
+- Cards (milestone 5, spec 03) render as thread items; "keep recent cards in
+  the conversation history" (spec 03 § Behaviour) means this thread.
+
+## Acceptance criteria
+
+- [ ] Spoken and typed messages both appear in the thread with their replies
+- [ ] The thread survives rotation; it is gone after the app is closed and reopened
+- [ ] The clear button empties the thread and the next message starts a fresh conversation
+- [ ] The hold button does not move while a gesture is in progress
+- [ ] Typed input works as an alternative to hold-to-talk
