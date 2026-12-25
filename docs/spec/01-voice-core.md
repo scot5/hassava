@@ -14,8 +14,10 @@ Shared Kotlin Multiplatform module. No UI and no direct platform calls. Targets:
 - HA WebSocket API over `wss://`. Allow `ws://` only for local addresses, with a warning. Local means: `localhost`, `.local` names, the loopback literals (`127.0.0.0/8`, `::1`) and complete RFC 1918 IPv4 literals (`10/8`, `172.16/12`, `192.168/16`). A DNS name that merely starts with a range prefix is not local, and URLs with userinfo (`user:password@host`) are rejected, so the local-only check always sees the real destination host.
 - Sign in through HA's OAuth flow. A long-lived token is acceptable for early development only.
 - Store tokens in the platform's secure storage, never in plain files or logs.
+- Early development (milestone 2 app): the app takes the HA URL and a long-lived token in a settings screen and keeps them in the platform's secure storage (Android: EncryptedSharedPreferences, see `apps/android`), written as one committed profile so a partial write cannot pair a new endpoint with an old token. OAuth sign-in replaces the long-lived token later.
 - Support a local and a remote URL and pick whichever is reachable.
 - Reconnect automatically with increasing delay, then register again.
+- Command ids must strictly increase on the wire across one connection: HA rejects a message whose id is not greater than every previous one with `id_reuse`. When starting a run retires an earlier one, the retirement's `unsubscribe_events` is sent first, so its command id is allocated before the new run's id.
 
 ## Assist pipeline
 
@@ -26,13 +28,13 @@ Start a run with `assist_pipeline/run`:
 | Voice | `stt` | `tts` |
 | Typed | `intent` | `intent` |
 
-- Audio: 16 kHz, 16-bit, mono PCM.
+- Audio: 16 kHz, 16-bit, mono PCM, streamed as raw frames with no container header. HA labels the stream as WAV in the STT metadata but passes the bytes through unchanged; a provider that needs a container (the `mistral_ai` STT integration) wraps the PCM itself. Verified against HA 2026.12.3 with the `mistral_ai` STT engine: a raw-PCM run transcribed synthetic speech correctly. An empty stream (the end-of-speech byte with no audio before it) makes that engine return an error result, which HA surfaces as `stt-stream-failed` "speech-to-text failed" without a log entry.
 - Wait for `stt-start` before sending audio.
 - Prefix every binary chunk with the `stt_binary_handler_id` byte from `run-start`. Send that byte alone to mark the end of speech.
 - Pass `conversation_id` to continue a conversation.
 - Pass `device_id` (from HA's device registry) so HA knows which client is asking. "This device" depends on it.
 - Let the user pick a pipeline; default to HA's preferred one.
-- Play the audio URL from `tts-end`, resolved against the current HA URL.
+- Play the audio URL from `tts-end`, resolved against the current HA URL. Absolute URLs are accepted only on the configured HA origin; URLs to other origins are refused, so a reply cannot send audio or data to a different host.
 
 ## State machine
 
@@ -44,6 +46,8 @@ Disconnected -> Idle -> Listening -> Processing -> Speaking -> Idle
 - Expose as a `StateFlow` with transcript, reply text, card and error.
 - Cancel works from every active state. Cancelling an Assist run sends `unsubscribe_events` (a fresh command id, the run id as `subscription`) and returns to Idle without waiting for HA to acknowledge the cancellation. Decision 2026-12-25: fire-and-forget for now; waiting for the acknowledgment before returning to Idle is tracked as a follow-up issue.
 - Starting to talk while a reply is playing stops playback.
+- One run at a time: starting a run retires any active run — HA is unsubscribed for it, its audio endpoints stop, and its late events no longer touch the shared state. Cancel retires the run the same way, so a queued reply cannot start playback after Cancel returns. A run that ends without HA confirming it (microphone failure, collector gone) is unsubscribed so HA does not wait for audio until its pipeline timeout.
+- A dropped connection retires every active run the same way: audio stops, queued events are discarded, and each run's collector receives `ConnectionLost` so it can surface the failure. Buffered events that arrived before the drop are never played.
 
 ## Platform interfaces
 
@@ -53,6 +57,10 @@ interface AudioOutput { suspend fun play(url: String); fun stop() }
 interface SecureStore { /* get, put, delete */ }
 interface DeviceController { /* see 02-device-control.md */ }
 ```
+
+`AudioOutput.stop()` latches: after it has been called, `play()` must not start playback — the stop check and the player registration are one atomic step in the implementation, so a stop that runs first refuses the playback and a stop that runs after always reaches the player. Callers use a fresh output per run. This is what makes "a queued reply cannot start playback after Cancel returns" hold even when the run loop passed its currency check just before the cancel.
+
+Implemented for Android in `apps/android` (milestone 2): `AndroidAudioInput` (AudioRecord, 16 kHz mono PCM chunks), `AndroidAudioOutput` (MediaPlayer), `AndroidSecureStore` (EncryptedSharedPreferences). `DeviceController` arrives with the device-control milestone.
 
 ## Errors the user must be able to tell apart
 
@@ -65,13 +73,19 @@ interface DeviceController { /* see 02-device-control.md */ }
 ## Acceptance criteria
 
 - [x] A typed question returns a reply in the command-line client
-- [ ] A spoken English and a spoken Dutch command both work
+- [x] A spoken English and a spoken Dutch command both work
 - [x] A follow-up question keeps its context
 - [x] The client recovers by itself after HA restarts
-- [ ] Cancelling stops both recording and playback
+- [x] Cancelling stops both recording and playback
 - [x] Protocol code has unit tests against a fake WebSocket server
 
 Results, 2026-12-25: a typed reply, follow-up context, `:quit`, recovery after a Home Assistant restart, and a Dutch typed command were reported working against the owner's own Home Assistant (HA version not recorded). The Dutch result was typed text, so the spoken English/Dutch criterion stays open until the voice loop exists. The unit-test criterion was verified in the same session: 23 tests pass with `./gradlew :core:jvmTest` against a fake WebSocket.
+
+Results, 2026-12-25 (milestone 2): a diagnostic voice run (start_stage `stt`, end_stage `stt`) against the owner's HA 2026.12.3 streamed raw PCM exactly as the app does, and the `mistral_ai` STT engine transcribed synthetic speech correctly — the WebSocket audio protocol is verified end to end. The app's own spoken run is still pending on-device verification; its first attempt failed because the hold gesture was cancelled mid-press (see the milestone 2 PR).
+
+Results, 2026-12-25 (milestone 2, on device): the owner reported a spoken English command, a spoken Dutch command, a follow-up question keeping context, and cancel working both while recording and during playback, on a OnePlus NE2213 running Android 16 (security patch 2026-06-01) against their HA 2026.12.3 with the `mistral_ai` STT engine. All voice-loop acceptance criteria above are now ticked on that report.
+
+Results, 2026-12-25 (milestone 2, on device, tablet): pressing hold-to-talk while a reply was playing first failed with `Pipeline failure [id_reuse]` — HA requires command ids to strictly increase on the wire, and the retirement unsubscribe went out with a higher id before the new run command (reproduced against the owner's HA 2026.12.3: old order rejected, fixed order accepted). After allocating ids in wire order, the owner reported the interrupt working on a Samsung Galaxy Tab S10 FE (SM-X620) running Android 17 (security patch 2026-12-05) against their HA 2026.12.3: the reply stops and a new run starts.
 
 ## Later: raise to talk (Wear OS)
 
