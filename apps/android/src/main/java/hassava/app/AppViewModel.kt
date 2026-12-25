@@ -178,6 +178,28 @@ class AppViewModel(
     }
 
     /**
+     * Admission guard shared by [startTalking] and [sendTyped] (spec 01):
+     * refuses while disconnected, listening or processing; refuses when
+     * another run holds admission (currentInput or typedRunPending) unless
+     * the state says SPEAKING, where a new press interrupts the reply.
+     * Returns the client and current status when admitted, null when refused.
+     */
+    private fun admitRun(): Pair<HaClient, AssistStatus>? {
+        val c = client ?: return null
+        val status = _uiState.value.status
+        when (status) {
+            AssistStatus.DISCONNECTED,
+            AssistStatus.LISTENING,
+            AssistStatus.PROCESSING,
+            -> return null
+            else -> Unit
+        }
+        if (currentInput != null && status != AssistStatus.SPEAKING) return null
+        if (typedRunPending) return null
+        return Pair(c, status)
+    }
+
+    /**
      * Hold-to-talk: starts a voice run and returns true when one started.
      * [stopTalking] (button released) completes the audio flow, which sends
      * the end-of-speech byte; the run then continues to the spoken reply.
@@ -186,22 +208,7 @@ class AppViewModel(
      * accumulate while the connection waits.
      */
     fun startTalking(): Boolean {
-        val c = client ?: return false
-        val status = _uiState.value.status
-        when (status) {
-            // Actively recording or processing, or not connected: refuse.
-            AssistStatus.DISCONNECTED,
-            AssistStatus.LISTENING,
-            AssistStatus.PROCESSING,
-            -> return false
-            else -> Unit
-        }
-        // Guard the status-lag window: a press whose run has not shown up in
-        // the state yet must not start a second collector — unless the state
-        // says SPEAKING, where a press interrupts the reply (spec 01).
-        if (currentInput != null && status != AssistStatus.SPEAKING) return false
-        // A typed run the core has not published yet owns admission.
-        if (typedRunPending) return false
+        val (c, status) = admitRun() ?: return false
         val input = audioInputFactory()
         currentInput = input
         val generation = threadGeneration
@@ -245,17 +252,7 @@ class AppViewModel(
     fun sendTyped(text: String): Boolean {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return false
-        val c = client ?: return false
-        val status = _uiState.value.status
-        when (status) {
-            AssistStatus.DISCONNECTED,
-            AssistStatus.LISTENING,
-            AssistStatus.PROCESSING,
-            -> return false
-            else -> Unit
-        }
-        if (currentInput != null && status != AssistStatus.SPEAKING) return false
-        if (typedRunPending) return false
+        val (c, status) = admitRun() ?: return false
         typedRunPending = true
         val generation = threadGeneration
         val token = Any()

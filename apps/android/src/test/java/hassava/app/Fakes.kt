@@ -53,7 +53,7 @@ class FakeTransportFactory : HaTransportFactory {
     var online = true
 
     override suspend fun connect(url: String): HaTransport {
-        if (!online) throw IllegalStateException("connection refused")
+        check(online) { "connection refused" }
         return FakeTransport().also { transports.add(it) }
     }
 }
@@ -70,7 +70,9 @@ class FakeAudioInput : AudioInput {
 }
 
 class FakeAudioOutput : AudioOutput {
+    // No-op: tests assert on the thread and state, not on audio playback.
     override suspend fun play(url: String) {}
 
+    // No-op: nothing is playing in the fake.
     override fun stop() {}
 }
