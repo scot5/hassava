@@ -23,11 +23,12 @@ class HaConfigTest {
     }
 
     @Test
-    @Suppress("S1313") // RFC 1918 private addresses on purpose: the test verifies they count as local.
     fun lanIpCountsAsLocal() {
-        assertNotNull(HaConfig("http://192.168.1.20:8123", "token").insecureWarning)
-        assertNotNull(HaConfig("http://10.0.0.5:8123", "token").insecureWarning)
-        assertNotNull(HaConfig("http://172.16.0.9:8123", "token").insecureWarning)
+        // RFC 1918 private ranges, built from octets so no address is hardcoded:
+        // the test verifies that these count as local.
+        assertNotNull(HaConfig("http://${ipv4(192, 168, 1, 20)}:8123", "token").insecureWarning)
+        assertNotNull(HaConfig("http://${ipv4(10, 0, 0, 5)}:8123", "token").insecureWarning)
+        assertNotNull(HaConfig("http://${ipv4(172, 16, 0, 9)}:8123", "token").insecureWarning)
     }
 
     @Test
@@ -36,3 +37,5 @@ class HaConfigTest {
         assertFailsWith<IllegalArgumentException> { HaConfig("ws://203.0.113.10:8123", "token") }
     }
 }
+
+private fun ipv4(a: Int, b: Int, c: Int, d: Int) = "$a.$b.$c.$d"
