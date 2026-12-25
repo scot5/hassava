@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -42,9 +44,18 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.Spacer
 import androidx.core.content.ContextCompat
 import hassava.core.AssistStatus
 
@@ -121,10 +132,15 @@ private fun TalkScreen(
     val busy = state.status == AssistStatus.LISTENING ||
         state.status == AssistStatus.PROCESSING ||
         state.status == AssistStatus.SPEAKING
+    // A run accepted while the connection was down waits for it to recover
+    // (issue #30); Cancel stays visible while one waits.
+    val waiting = state.waitingForConnection
     // Send admission mirrors AppViewModel.sendTyped: refused while
-    // disconnected, listening or processing; allowed while a reply plays,
+    // disconnected, listening or processing, and while a run waits for the
+    // connection (at most one waiting run); allowed while a reply plays,
     // where sending interrupts the playback (spec 01).
     val sendEnabled = typedText.isNotBlank() &&
+        !waiting &&
         state.status != AssistStatus.DISCONNECTED &&
         state.status != AssistStatus.LISTENING &&
         state.status != AssistStatus.PROCESSING
@@ -178,11 +194,18 @@ private fun TalkScreen(
                     .padding(horizontal = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(state.thread) { item -> ThreadItemBubble(item) }
+                items(state.thread) { item -> ThreadItemBubble(item, onCancel = viewModel::cancel) }
             }
 
-            // Transient run status line (spec 06): Listening, Processing, Speaking.
-            if (busy) {
+            // Transient run status line (spec 06): Waiting for connection, Listening,
+            // Processing, Speaking.
+            if (waiting) {
+                Text(
+                    text = "Waiting for connection…",
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                )
+            } else if (busy) {
                 val statusText = when (state.status) {
                     AssistStatus.LISTENING -> "Listening…"
                     AssistStatus.PROCESSING -> "Processing…"
@@ -203,19 +226,10 @@ private fun TalkScreen(
                 )
             }
 
-            // Cancel sits above the input bar: the hold button is anchored to
-            // the bottom of the screen, so adding or removing Cancel here never
-            // moves it out from under the user's finger mid-gesture.
-            if (busy) {
-                Button(
-                    onClick = viewModel::cancel,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp),
-                ) {
-                    Text("Cancel")
-                }
-            }
+            // Cancel lives on the in-progress message bubbles themselves
+            // (issue #30), not in a button down here: the hold button is
+            // anchored to the bottom of the screen, so nothing down here may
+            // move it out from under the user's finger mid-gesture.
 
             // Input bar (spec 06): text field with send action, then the
             // hold-to-talk button anchored at the very bottom. Both stay
@@ -277,9 +291,12 @@ private fun TalkScreen(
     }
 }
 
-/** One chat bubble in the thread (spec 06). Cards join this in milestone 5. */
+/** One chat bubble in the thread (spec 06). Cards join this in milestone 5.
+ * A pending user bubble shows the busy animation and a cancel button;
+ * cancelling removes the bubble (issue #30). A playing reply bubble offers
+ * a stop button (spec 01: cancel works from every active state). */
 @Composable
-private fun ThreadItemBubble(item: ThreadItem) {
+private fun ThreadItemBubble(item: ThreadItem, onCancel: () -> Unit) {
     when (item) {
         is ThreadItem.UserMessage -> Row(
             modifier = Modifier.fillMaxWidth(),
@@ -294,10 +311,31 @@ private fun ThreadItemBubble(item: ThreadItem) {
                     )
                     .padding(12.dp),
             ) {
-                Text(
-                    text = item.text,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    // The busy animation sits left of the message, vertically
+                    // centered; a voice placeholder has no text yet, so the
+                    // animation is its content until the transcript fills in.
+                    if (item.pending) {
+                        BusyDots(color = MaterialTheme.colorScheme.onPrimaryContainer)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    if (item.text.isNotEmpty()) {
+                        Text(
+                            text = item.text,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.weight(1f),
+                        )
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
+                    if (item.pending) {
+                        CancelGlyph(
+                            onClick = onCancel,
+                            contentDescription = "Cancel message",
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                    }
+                }
             }
         }
         is ThreadItem.AssistantReply -> Row(
@@ -313,10 +351,20 @@ private fun ThreadItemBubble(item: ThreadItem) {
                     )
                     .padding(12.dp),
             ) {
-                Text(
-                    text = item.text,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = item.text,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (item.playing) {
+                        CancelGlyph(
+                            onClick = onCancel,
+                            contentDescription = "Stop playback",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
             }
         }
         is ThreadItem.ErrorMessage -> Text(
@@ -330,6 +378,47 @@ private fun ThreadItemBubble(item: ThreadItem) {
                 )
                 .padding(12.dp),
         )
+    }
+}
+
+/** A small "✕" button on a bubble: cancels the run behind a pending message
+ * or stops a playing reply (issue #30). A text glyph rather than a material
+ * icon, so the app needs no icons dependency. */
+@Composable
+private fun CancelGlyph(onClick: () -> Unit, contentDescription: String, color: Color) {
+    Box(
+        modifier = Modifier
+            .size(28.dp)
+            .clickable(onClick = onClick)
+            .semantics { this.contentDescription = contentDescription },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(text = "✕", color = color, style = MaterialTheme.typography.titleMedium)
+    }
+}
+
+/** The animated "…" of an in-progress run (issue #30): three dots pulsing
+ * out of phase, so a waiting or processing run is visibly alive. */
+@Composable
+private fun BusyDots(color: Color) {
+    val transition = rememberInfiniteTransition(label = "busy-dots")
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        repeat(3) { index ->
+            val alpha by transition.animateFloat(
+                initialValue = 0.2f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 600, delayMillis = index * 150),
+                    repeatMode = RepeatMode.Reverse,
+                ),
+                label = "dot-$index",
+            )
+            Text(
+                text = "•",
+                color = color.copy(alpha = alpha),
+                style = MaterialTheme.typography.titleLarge,
+            )
+        }
     }
 }
 

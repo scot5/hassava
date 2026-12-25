@@ -48,6 +48,7 @@ Disconnected -> Idle -> Listening -> Processing -> Speaking -> Idle
 - Starting to talk while a reply is playing stops playback.
 - One run at a time: starting a run retires any active run — HA is unsubscribed for it, its audio endpoints stop, and its late events no longer touch the shared state. Cancel retires the run the same way, so a queued reply cannot start playback after Cancel returns. A run that ends without HA confirming it (microphone failure, collector gone) is unsubscribed so HA does not wait for audio until its pipeline timeout.
 - A dropped connection retires every active run the same way: audio stops, queued events are discarded, and each run's collector receives `ConnectionLost` so it can surface the failure. Buffered events that arrived before the drop are never played.
+- A run started while the connection is down waits for the connection to recover before it registers (decision 2026-12-25, issue #30). Until it registers it has no command id, so `cancelActiveRun` cannot retract it: the caller retracts it by cancelling the run's collection, and a cancelled waiting run is never transmitted.
 
 ## Platform interfaces
 

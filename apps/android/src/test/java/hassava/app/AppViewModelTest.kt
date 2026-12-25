@@ -1,0 +1,305 @@
+@file:OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+
+package hassava.app
+
+import hassava.core.AssistStatus
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.intOrNull
+import org.junit.jupiter.api.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+/**
+ * ViewModel tests for a run that waits for the connection to recover and for
+ * the in-progress message bubbles (issue #30): Cancel retracts a waiting run
+ * and removes its bubble, at most one run waits, a run that is not cancelled
+ * dispatches when the connection recovers, and a voice placeholder fills in
+ * with its transcript in place.
+ */
+class AppViewModelTest {
+
+    @Test
+    fun cancelRetractsTypedRunWaitingForConnection() = runVmTest { factory, vm ->
+        connect(vm, factory)
+        dropConnection(vm, factory)
+
+        // A typed message is accepted while the connection is down and waits,
+        // visible as a pending bubble with a cancel button.
+        assertTrue(vm.sendTyped("Turn off the lights"))
+        runCurrent()
+        assertTrue(vm.uiState.value.waitingForConnection)
+        assertEquals(
+            listOf(ThreadItem.UserMessage(0, "Turn off the lights", typed = true, pending = true)),
+            vm.uiState.value.thread,
+        )
+
+        // At most one run waits: further submissions are refused.
+        assertFalse(vm.sendTyped("And the bedroom?"))
+        assertFalse(vm.startTalking())
+
+        // Cancel retracts the waiting run and removes its bubble.
+        vm.cancel()
+        runCurrent()
+        assertFalse(vm.uiState.value.waitingForConnection)
+        assertTrue(vm.uiState.value.thread.isEmpty())
+
+        // The connection recovers: the cancelled run never dispatches.
+        recoverConnection(factory)
+        advanceTimeBy(5_000)
+        runCurrent()
+        assertEquals(AssistStatus.IDLE, vm.uiState.value.status)
+        assertTrue(
+            factory.transports.all { t ->
+                t.sentTexts().none { it.contains("assist_pipeline/run") }
+            },
+            "a cancelled waiting run must never reach HA",
+        )
+        assertTrue(vm.uiState.value.thread.none { it is ThreadItem.AssistantReply })
+    }
+
+    @Test
+    fun cancelRetractsVoiceRunWaitingForConnection() = runVmTest { factory, vm ->
+        connect(vm, factory)
+        dropConnection(vm, factory)
+
+        // A hold-to-talk press is accepted while the connection is down and
+        // shows a pending placeholder bubble right away.
+        assertTrue(vm.startTalking())
+        runCurrent()
+        assertTrue(vm.uiState.value.waitingForConnection)
+        assertEquals(
+            listOf(ThreadItem.UserMessage(0, "", typed = false, pending = true)),
+            vm.uiState.value.thread,
+        )
+        vm.stopTalking()
+
+        // At most one run waits: typed and voice submissions are refused.
+        assertFalse(vm.sendTyped("Turn off the lights"))
+        assertFalse(vm.startTalking())
+
+        vm.cancel()
+        runCurrent()
+        assertFalse(vm.uiState.value.waitingForConnection)
+        assertTrue(vm.uiState.value.thread.isEmpty())
+
+        recoverConnection(factory)
+        advanceTimeBy(5_000)
+        runCurrent()
+        assertEquals(AssistStatus.IDLE, vm.uiState.value.status)
+        assertTrue(
+            factory.transports.all { t ->
+                t.sentTexts().none { it.contains("assist_pipeline/run") }
+            },
+            "a cancelled waiting voice run must never reach HA",
+        )
+    }
+
+    @Test
+    fun waitingTypedRunDispatchesWhenConnectionRecovers() = runVmTest { factory, vm ->
+        connect(vm, factory)
+        dropConnection(vm, factory)
+
+        assertTrue(vm.sendTyped("Turn on the kitchen light"))
+        runCurrent()
+        assertTrue(vm.uiState.value.waitingForConnection)
+
+        // The connection recovers: the waiting run registers and dispatches.
+        val transport = recoverConnection(factory)
+        runCurrent()
+        assertFalse(vm.uiState.value.waitingForConnection)
+        assertEquals(AssistStatus.PROCESSING, vm.uiState.value.status)
+        val runCommand = Json.parseToJsonElement(
+            transport.sentTexts().last { it.contains("assist_pipeline/run") },
+        ).jsonObject
+        assertEquals(
+            "Turn on the kitchen light",
+            runCommand["input"]?.jsonObject?.get("text")?.jsonPrimitive?.content,
+        )
+        val id = runCommand["id"]!!.jsonPrimitive.intOrNull!!
+
+        // HA answers: the bubble loses its cancel button and the reply lands.
+        transport.serverSends("""{"id":$id,"type":"result","success":true,"result":null}""")
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-1"},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"intent-end","data":{"intent_output":{"response":{"speech":{"plain":{"speech":"The kitchen light is on"}}},"conversation_id":"conv-1","continue_conversation":false}},"timestamp":"t"}}""",
+        )
+        transport.serverSends("""{"id":$id,"type":"event","event":{"type":"run-end","data":null,"timestamp":"t"}}""")
+        runCurrent()
+
+        assertEquals(AssistStatus.IDLE, vm.uiState.value.status)
+        assertEquals(
+            listOf(
+                ThreadItem.UserMessage(0, "Turn on the kitchen light", typed = true, pending = false),
+                ThreadItem.AssistantReply(1, "The kitchen light is on"),
+            ),
+            vm.uiState.value.thread,
+        )
+    }
+
+    @Test
+    fun connectedSendDoesNotWaitAndCancelRemovesBubble() = runVmTest { factory, vm ->
+        val transport = connect(vm, factory)
+
+        // A send on a healthy connection never shows the waiting state, but
+        // the bubble is pending until the reply arrives.
+        assertTrue(vm.sendTyped("Turn on the light"))
+        runCurrent()
+        assertFalse(vm.uiState.value.waitingForConnection)
+        assertEquals(AssistStatus.PROCESSING, vm.uiState.value.status)
+        assertEquals(
+            listOf(ThreadItem.UserMessage(0, "Turn on the light", typed = true, pending = true)),
+            vm.uiState.value.thread,
+        )
+
+        // Cancel retracts the active run through the core and removes the
+        // bubble from the thread.
+        vm.cancel()
+        runCurrent()
+        assertEquals(AssistStatus.IDLE, vm.uiState.value.status)
+        assertTrue(vm.uiState.value.thread.isEmpty())
+        assertEquals(
+            1,
+            transport.sentTexts().count { it.contains("unsubscribe_events") },
+            "cancel must unsubscribe the run exactly once",
+        )
+    }
+
+    @Test
+    fun voicePlaceholderFillsWithTranscriptInPlace() = runVmTest { factory, vm ->
+        val transport = connect(vm, factory)
+
+        // The press shows a pending placeholder bubble with no text yet.
+        assertTrue(vm.startTalking())
+        runCurrent()
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        assertEquals(
+            listOf(ThreadItem.UserMessage(0, "", typed = false, pending = true)),
+            vm.uiState.value.thread,
+        )
+        val id = Json.parseToJsonElement(
+            transport.sentTexts().last { it.contains("assist_pipeline/run") },
+        ).jsonObject["id"]!!.jsonPrimitive.intOrNull!!
+
+        // HA starts the pipeline; the fake microphone is already released, so
+        // the end-of-speech byte goes out on its own.
+        transport.serverSends("""{"id":$id,"type":"result","success":true,"result":null}""")
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-1","runner_data":{"stt_binary_handler_id":3,"timeout":60}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-start","data":{"engine":"stt.x"},"timestamp":"t"}}""",
+        )
+        runCurrent()
+
+        // The transcript fills the placeholder in place, still pending.
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-end","data":{"stt_output":{"text":"Turn on the light"}},"timestamp":"t"}}""",
+        )
+        runCurrent()
+        assertEquals(
+            listOf(ThreadItem.UserMessage(0, "Turn on the light", typed = false, pending = true)),
+            vm.uiState.value.thread,
+        )
+
+        // The reply ends the bubble's pending state and joins the thread.
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"intent-end","data":{"intent_output":{"response":{"speech":{"plain":{"speech":"The light is on"}}},"conversation_id":"conv-1","continue_conversation":false}},"timestamp":"t"}}""",
+        )
+        transport.serverSends("""{"id":$id,"type":"event","event":{"type":"run-end","data":null,"timestamp":"t"}}""")
+        runCurrent()
+
+        assertEquals(AssistStatus.IDLE, vm.uiState.value.status)
+        assertEquals(
+            listOf(
+                ThreadItem.UserMessage(0, "Turn on the light", typed = false, pending = false),
+                ThreadItem.AssistantReply(1, "The light is on"),
+            ),
+            vm.uiState.value.thread,
+        )
+    }
+
+    /** Runs [block] with the Main dispatcher on the test scheduler. */
+    private fun runVmTest(
+        block: suspend TestScope.(factory: FakeTransportFactory, vm: AppViewModel) -> Unit,
+    ) = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val factory = FakeTransportFactory()
+            val vm = AppViewModel(
+                store = FakeStore(),
+                transportFactory = { factory },
+                audioInputFactory = { FakeAudioInput() },
+                audioOutputFactory = { FakeAudioOutput() },
+                deviceController = null,
+                clientInfoProvider = { null },
+            )
+            block(factory, vm)
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    /** Saves settings and drives the fake server through authentication. */
+    private suspend fun TestScope.connect(
+        vm: AppViewModel,
+        factory: FakeTransportFactory,
+    ): FakeTransport {
+        vm.saveSettings("http://ha.local:8123", "TOKEN")
+        runCurrent()
+        val transport = factory.transports.last()
+        transport.serverSends("""{"type":"auth_required","ha_version":"2026.1.0"}""")
+        runCurrent()
+        transport.serverSends("""{"type":"auth_ok","ha_version":"2026.1.0"}""")
+        runCurrent()
+        assertEquals(AssistStatus.IDLE, vm.uiState.value.status)
+        return transport
+    }
+
+    /** Drops the socket; reconnect attempts fail while the factory is offline. */
+    private suspend fun TestScope.dropConnection(
+        vm: AppViewModel,
+        factory: FakeTransportFactory,
+    ) {
+        factory.online = false
+        factory.transports.last().close()
+        runCurrent()
+        assertEquals(AssistStatus.ERROR, vm.uiState.value.status)
+    }
+
+    /** Brings the connection back and drives the new socket through auth. */
+    private suspend fun TestScope.recoverConnection(
+        factory: FakeTransportFactory,
+    ): FakeTransport {
+        factory.online = true
+        val count = factory.transports.size
+        // The reconnect backoff starts at 1s and doubles to at most 30s.
+        awaitUntil { factory.transports.size > count }
+        val transport = factory.transports.last()
+        transport.serverSends("""{"type":"auth_required","ha_version":"2026.1.0"}""")
+        runCurrent()
+        transport.serverSends("""{"type":"auth_ok","ha_version":"2026.1.0"}""")
+        runCurrent()
+        return transport
+    }
+}
+
+private suspend fun awaitUntil(condition: () -> Boolean) {
+    withTimeout(60_000) {
+        while (!condition()) delay(1)
+    }
+}
