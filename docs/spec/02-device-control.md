@@ -101,10 +101,12 @@ Registration and commands run over the client's own HA WebSocket connection, thr
 
 ### Milestone 3 acceptance
 
-- [ ] The Android app appears as an HA device with a volume number entity while it is connected
-- [ ] Moving the volume slider in HA changes the phone's volume, and the entity state follows the client's confirmed result
-- [ ] The entity becomes unavailable when the app disconnects
-- [ ] The voice loop still works when the integration is not installed
+- [x] The Android app appears as an HA device with a volume number entity while it is connected
+- [x] Moving the volume slider in HA changes the phone's volume, and the entity state follows the client's confirmed result
+- [x] The entity becomes unavailable when the app disconnects
+- [x] The voice loop still works when the integration is not installed
+
+Results, 2026-12-25 (on device): verified on a Samsung Galaxy Tab S10 FE (SM-X620, Android 17, security patch 2026-12-05) against the owner's HA 2026.12.3, reading HA's WebSocket API and the tablet over adb in the same session. The app registered as device "SM-X620" (app version 0.3) with entity `number.sm_x620_volume` (slider 0 to 1, step 0.01). A `number.set_value` of 0.3 succeeded, the entity state became 0.3, and the tablet's music stream volume read back index 5 of max 15 over adb — the entity follows the client's confirmed result. Force-stopping the app made the entity unavailable; relaunching made it available again. For the last criterion the hassava config entry was disabled over the HA API (no restart): `hassava/register` then answered `not_loaded`, the same non-success result an absent integration produces, and the owner reported hold-to-talk still working in that state; the entry was re-enabled afterwards and the app re-registered. The owner also reported hold-to-talk working after these changes with the integration loaded. The first real-HA attempt failed with "not a valid option at 'type'": on HA 2026.12 each command schema must declare its `type` literal (fixed and recorded above).
 
 ## Acceptance criteria
 
