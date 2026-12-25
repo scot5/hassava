@@ -113,15 +113,10 @@ class HaClient(
             sendCommand(HaFrame.Text(runMessage(id, text, conversationId, pipelineId, deviceId)))
             var conversation = conversationId
             for (message in messages) {
-                if (mutex.withLock { currentRunId != id }) {
-                    // Retired (newer run, cancel, disconnect): discard its
-                    // events, but still deliver the connection-loss notice so
-                    // the collector learns the connection dropped.
-                    if (message is ServerMessage.ConnectionLost) {
-                        handleRunMessage(id, message, conversation, this::send)
-                        break
-                    }
-                    continue
+                when (retiredAction(id, message, conversation, this::send)) {
+                    RunCurrency.STOP -> break
+                    RunCurrency.DISCARD -> continue
+                    RunCurrency.CURRENT -> Unit
                 }
                 val progress = handleRunMessage(id, message, conversation, this::send)
                 conversation = progress.conversationId
@@ -241,31 +236,69 @@ class HaClient(
         val gate = SttGate()
         var conversation = conversationId
         for (message in messages) {
-            if (mutex.withLock { currentRunId != runId }) {
-                // Retired (newer run, cancel, disconnect): discard its events
-                // so a queued tts-end cannot start playback, but still deliver
-                // the connection-loss notice.
-                if (message is ServerMessage.ConnectionLost) {
-                    handleRunMessage(runId, message, conversation, sendEvent)
-                    return false
-                }
-                continue
+            when (retiredAction(runId, message, conversation, sendEvent)) {
+                RunCurrency.STOP -> return false
+                RunCurrency.DISCARD -> continue
+                RunCurrency.CURRENT -> Unit
             }
-            if (message is ServerMessage.Event) {
-                // Playback happens here, not in handleRunMessage, because it
-                // needs the platform AudioOutput.
-                if (message.event["type"].str() == "tts-end") {
-                    handleTtsEnd(runId, message.event, audioOutput, sendEvent)
-                    continue
-                }
-                val handlerId = gate.onEvent(message.event)
-                if (handlerId != null && !sttReady.isCompleted) {
-                    sttReady.complete(handlerId)
-                }
+            if (message is ServerMessage.Event &&
+                handleVoiceEvent(runId, message.event, gate, sttReady, audioOutput, sendEvent)
+            ) {
+                continue
             }
             val progress = handleRunMessage(runId, message, conversation, sendEvent)
             conversation = progress.conversationId
             if (progress.finished) return true
+        }
+        return false
+    }
+
+    /** What a run loop should do with a message, given the run's currency. */
+    private enum class RunCurrency { CURRENT, DISCARD, STOP }
+
+    /**
+     * Checks whether [runId] is still the current run. A retired run (newer
+     * run, cancel, disconnect) has its events discarded — except a
+     * connection-loss notice, which is delivered so the collector learns the
+     * connection dropped, after which the loop stops.
+     */
+    private suspend fun retiredAction(
+        runId: Int,
+        message: ServerMessage,
+        conversationId: String?,
+        sendEvent: suspend (PipelineEvent) -> Unit,
+    ): RunCurrency {
+        if (mutex.withLock { currentRunId == runId }) return RunCurrency.CURRENT
+        if (message is ServerMessage.ConnectionLost) {
+            handleRunMessage(runId, message, conversationId, sendEvent)
+            return RunCurrency.STOP
+        }
+        return RunCurrency.DISCARD
+    }
+
+    /**
+     * Handles a voice run's server event that needs the platform audio
+     * adapters: playback on tts-end, the stt binary handler id gate
+     * otherwise. Returns true when the event was fully handled here (tts-end)
+     * and the run loop should skip the generic handler.
+     */
+    private suspend fun handleVoiceEvent(
+        runId: Int,
+        event: JsonObject,
+        gate: SttGate,
+        sttReady: CompletableDeferred<Int>,
+        audioOutput: AudioOutput,
+        sendEvent: suspend (PipelineEvent) -> Unit,
+    ): Boolean {
+        // Playback happens here, not in handleRunMessage, because it needs
+        // the platform AudioOutput.
+        if (event["type"].str() == "tts-end") {
+            handleTtsEnd(runId, event, audioOutput, sendEvent)
+            return true
+        }
+        val handlerId = gate.onEvent(event)
+        if (handlerId != null && !sttReady.isCompleted) {
+            sttReady.complete(handlerId)
         }
         return false
     }
