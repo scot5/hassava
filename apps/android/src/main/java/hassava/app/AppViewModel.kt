@@ -114,6 +114,14 @@ class AppViewModel(
     private var typedRunPending = false
 
     /**
+     * The thread bubble of the run currently in progress, or null when no run
+     * is active or the run already delivered its reply (issue #30). The
+     * bubble shows the busy animation and a cancel button while pending;
+     * cancelling removes it from the thread.
+     */
+    private var activeBubbleId: Long? = null
+
+    /**
      * Identity token of the run that waits for the connection, or null when
      * no run waits (issue #30). A token, not the job, because a collector's
      * `finally` can run before its [Job] reference is assigned.
@@ -211,6 +219,10 @@ class AppViewModel(
         val (c, status) = admitRun() ?: return false
         val input = audioInputFactory()
         currentInput = input
+        // The in-progress voice run is visible as a pending bubble right
+        // away; the transcript fills it in place when HA sends it (#30).
+        val bubbleId = chatThread.appendPendingUserMessage("", typed = false)
+        activeBubbleId = bubbleId
         val generation = threadGeneration
         val token = Any()
         // A run accepted while the connection is down waits in the core's
@@ -222,13 +234,17 @@ class AppViewModel(
         voiceRunJob = viewModelScope.launch {
             try {
                 c.runVoice(input, audioOutputFactory(), chatThread.conversationId).collect { event ->
-                    if (generation == threadGeneration) handleRunEvent(event)
+                    if (generation == threadGeneration) handleRunEvent(event, bubbleId)
                 }
             } catch (e: HaException) {
                 // Expected connection failures (for example login expired);
                 // the core state already carries the error.
                 if (generation == threadGeneration) chatThread.appendError(e.error.toString())
             } finally {
+                // Backstop: a run whose collector ends without a terminal
+                // event still loses its cancel button. Scoped to this run's
+                // own bubble, so a retiring run cannot touch a newer run's.
+                finishBubble(bubbleId)
                 if (currentInput === input) currentInput = null
                 if (waitingRunToken === token) clearWaiting()
             }
@@ -256,17 +272,21 @@ class AppViewModel(
         typedRunPending = true
         val generation = threadGeneration
         val token = Any()
-        chatThread.appendUserMessage(trimmed, typed = true)
+        // The message appears in the thread immediately as a pending bubble
+        // with a cancel button (issue #30).
+        val bubbleId = chatThread.appendPendingUserMessage(trimmed, typed = true)
+        activeBubbleId = bubbleId
         // Same waiting tracking as [startTalking] (issue #30).
         if (status == AssistStatus.ERROR) markWaiting(token)
         typedRunJob = viewModelScope.launch {
             try {
                 c.runTyped(trimmed, chatThread.conversationId).collect { event ->
-                    if (generation == threadGeneration) handleRunEvent(event)
+                    if (generation == threadGeneration) handleRunEvent(event, bubbleId)
                 }
             } catch (e: HaException) {
                 if (generation == threadGeneration) chatThread.appendError(e.error.toString())
             } finally {
+                finishBubble(bubbleId)
                 typedRunPending = false
                 if (waitingRunToken === token) clearWaiting()
             }
@@ -284,6 +304,7 @@ class AppViewModel(
      */
     fun clearThread() {
         threadGeneration++
+        activeBubbleId = null
         voiceRunJob?.cancel()
         typedRunJob?.cancel()
         clearWaiting()
@@ -292,13 +313,17 @@ class AppViewModel(
     }
 
     /**
-     * Cancels the active or waiting run (spec 01, issue #30). A run still
-     * waiting for the connection has no command id in the core yet, so
-     * cancelActiveRun cannot retract it: its collector job is cancelled so
-     * it never dispatches when the connection recovers. A run that
-     * registered in the meantime is retired through the core.
+     * Cancels the active or waiting run (spec 01, issue #30). The run's
+     * pending bubble disappears from the thread; a reply already playing
+     * keeps its bubbles and just stops. A run still waiting for the
+     * connection has no command id in the core yet, so cancelActiveRun
+     * cannot retract it: its collector job is cancelled so it never
+     * dispatches when the connection recovers. A run that registered in
+     * the meantime is retired through the core.
      */
     fun cancel() {
+        activeBubbleId?.let { chatThread.removeUserMessage(it) }
+        activeBubbleId = null
         voiceRunJob?.cancel()
         typedRunJob?.cancel()
         clearWaiting()
@@ -324,22 +349,41 @@ class AppViewModel(
         _uiState.update { it.copy(waitingForConnection = false) }
     }
 
+    /** Ends the bubble of the run behind [bubbleId]: the cancel button goes
+     * away, the message stays. Clears [activeBubbleId] only when it still
+     * points at this run, so a retiring run cannot finish a newer run's
+     * bubble (issue #30). */
+    private fun finishBubble(bubbleId: Long) {
+        chatThread.finishUserMessage(bubbleId)
+        if (activeBubbleId == bubbleId) activeBubbleId = null
+    }
+
     /**
      * Appends a pipeline event to the chat thread (spec 06): the user's
-     * spoken transcript, the assistant's reply, and errors. Typed messages
-     * are appended by [sendTyped] directly; [IntentStarted] is not double-
-     * counted because typed runs append on send.
+     * spoken transcript fills the run's pending bubble in place, the
+     * assistant's reply ends it, and errors appear in the thread. Typed
+     * messages are appended by [sendTyped] directly; [IntentStarted] is not
+     * double-counted because typed runs append on send. [bubbleId] is the
+     * receiving run's own bubble, captured at launch (issue #30).
      */
-    private fun handleRunEvent(event: PipelineEvent) {
+    private fun handleRunEvent(event: PipelineEvent, bubbleId: Long) {
         when (event) {
             is PipelineEvent.RunStarted -> chatThread.setConversationId(event.conversationId)
             is PipelineEvent.TranscriptReceived ->
-                chatThread.appendUserMessage(event.text, typed = false)
-            is PipelineEvent.ReplyReceived ->
+                chatThread.setUserMessageText(bubbleId, event.text)
+            is PipelineEvent.ReplyReceived -> {
+                finishBubble(bubbleId)
                 chatThread.appendReply(event.text, event.conversationId)
-            is PipelineEvent.Failed -> chatThread.appendError(event.message)
-            is PipelineEvent.ConnectionLost ->
+            }
+            is PipelineEvent.Failed -> {
+                finishBubble(bubbleId)
+                chatThread.appendError(event.message)
+            }
+            is PipelineEvent.ConnectionLost -> {
+                finishBubble(bubbleId)
                 chatThread.appendError("Connection to Home Assistant lost")
+            }
+            is PipelineEvent.RunFinished -> finishBubble(bubbleId)
             else -> Unit
         }
     }
@@ -350,6 +394,7 @@ class AppViewModel(
         // The new client starts a fresh thread: retire the old runs and
         // discard their late events, like [clearThread] does.
         threadGeneration++
+        activeBubbleId = null
         voiceRunJob?.cancel()
         typedRunJob?.cancel()
         clearWaiting()
@@ -373,6 +418,9 @@ class AppViewModel(
                 ) {
                     clearWaiting()
                 }
+                // The playing reply's bubble offers a stop button (spec 01:
+                // cancel works from every active state).
+                chatThread.setLastReplyPlaying(state.status == AssistStatus.SPEAKING)
                 _uiState.update {
                     it.copy(
                         status = state.status,

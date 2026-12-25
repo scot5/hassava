@@ -7,13 +7,27 @@ import kotlinx.coroutines.flow.update
 
 /** One item in the chat thread (spec 06). Cards join this list in milestone 5. */
 sealed interface ThreadItem {
-    /** The user's message: a spoken transcript or typed text. */
-    data class UserMessage(val text: String, val typed: Boolean) : ThreadItem
+    /**
+     * The user's message: a spoken transcript or typed text. While [pending]
+     * is true the run behind it is still active: the bubble shows the busy
+     * animation and a cancel button, and cancelling removes the bubble from
+     * the thread (issue #30). [text] is empty while a voice placeholder
+     * waits for its transcript; the placeholder is filled in place.
+     */
+    data class UserMessage(
+        val id: Long,
+        val text: String,
+        val typed: Boolean,
+        val pending: Boolean = false,
+    ) : ThreadItem
 
-    /** The assistant's spoken reply, also shown as text. */
-    data class AssistantReply(val text: String) : ThreadItem
+    /**
+     * The assistant's spoken reply, also shown as text. While [playing] is
+     * true the reply is being spoken and the bubble offers a stop button
+     * (spec 01: cancel works from every active state).
+     */
+    data class AssistantReply(val text: String, val playing: Boolean = false) : ThreadItem
 
-    /** A failure surfaced in the thread (spec 06: errors appear in the thread). */
     data class ErrorMessage(val text: String) : ThreadItem
 }
 
@@ -33,14 +47,60 @@ class ChatThread {
     var conversationId: String? = null
         private set
 
-    fun appendUserMessage(text: String, typed: Boolean) {
-        _items.update { it + ThreadItem.UserMessage(text, typed) }
+    private var nextId = 0L
+
+    /**
+     * Appends the pending bubble of a new run and returns its id. The bubble
+     * shows the busy animation and a cancel button until [finishUserMessage]
+     * or [removeUserMessage] (issue #30).
+     */
+    fun appendPendingUserMessage(text: String, typed: Boolean): Long {
+        val id = nextId++
+        _items.update { it + ThreadItem.UserMessage(id, text, typed, pending = true) }
+        return id
+    }
+
+    /** Fills in the transcript of a pending voice bubble, in place (issue #30). */
+    fun setUserMessageText(id: Long, text: String) {
+        _items.update { items ->
+            items.map { item ->
+                if (item is ThreadItem.UserMessage && item.id == id) item.copy(text = text) else item
+            }
+        }
+    }
+
+    /** Ends a run's bubble: the cancel button goes away, the message stays. */
+    fun finishUserMessage(id: Long) {
+        _items.update { items ->
+            items.map { item ->
+                if (item is ThreadItem.UserMessage && item.id == id) item.copy(pending = false) else item
+            }
+        }
+    }
+
+    /** Removes a bubble: a cancelled run's message disappears (issue #30). */
+    fun removeUserMessage(id: Long) {
+        _items.update { items -> items.filterNot { it is ThreadItem.UserMessage && it.id == id } }
     }
 
     /** Appends the assistant's reply and records the conversation id for follow-ups. */
     fun appendReply(text: String, conversationId: String) {
         this.conversationId = conversationId
         _items.update { it + ThreadItem.AssistantReply(text) }
+    }
+
+    /** Marks the last reply as playing or not, for the stop button (spec 01). */
+    fun setLastReplyPlaying(playing: Boolean) {
+        _items.update { items ->
+            val index = items.indexOfLast { it is ThreadItem.AssistantReply }
+            if (index < 0) {
+                items
+            } else {
+                items.mapIndexed { i, item ->
+                    if (i == index && item is ThreadItem.AssistantReply) item.copy(playing = playing) else item
+                }
+            }
+        }
     }
 
     fun appendError(text: String) {

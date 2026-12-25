@@ -33,11 +33,18 @@ of spec 03 later: each reply can carry a card rendered as a thread item.
   2026-12-25); at most one message waits, and Clear and Cancel both retract
   it (issue #30).
 - **Waiting for the connection** (issue #30). A hold-to-talk press accepted
-  while the connection is down waits the same way as a typed message. Cancel
-  stays visible while a run waits and retracts it — a cancelled waiting run
-  is never transmitted when the connection recovers. At most one run waits
-  at a time: further submissions while one waits are refused, so runs cannot
-  pile up.
+  while the connection is down waits the same way as a typed message. At most
+  one run waits at a time: further submissions while one waits are refused,
+  so runs cannot pile up.
+- **In-progress messages carry their own Cancel** (issue #30, decision with
+  the owner 2026-12-25). A run in progress shows as a pending bubble in the
+  thread with an animated "…" and a cancel button on the bubble — there is no
+  separate Cancel button at the bottom. A voice run shows a placeholder
+  bubble from the press; the transcript fills it in place when HA sends it.
+  The reply ends the pending state. Cancelling removes the run's bubble from
+  the thread, and a cancelled run is never transmitted. A reply that is
+  playing offers a stop button on its bubble (spec 01: cancel works from
+  every active state).
 
 ## Layout
 
@@ -47,16 +54,17 @@ of spec 03 later: each reply can carry a card rendered as a thread item.
   and errors appear in the thread.
 - Input bar at the bottom: hold-to-talk button and the text field with a
   send action.
-- Cancel stays reachable in every active state (spec 01 § State machine)
-  and while a run waits for the connection, and the hold button must not
+- Cancel lives on the in-progress message bubbles (pending user messages and
+  a playing reply), not in a separate button, and the hold button must not
   move while a gesture is in progress — the milestone 2 lesson.
 
 ## Behaviour
 
 - Follow-up questions keep the HA `conversation_id` until the thread is
   cleared.
-- A run that waits for the connection shows "Waiting for connection…" and
-  Cancel; cancelling it means it is never transmitted when the connection
+- A run that waits for the connection shows "Waiting for connection…"; its
+  pending bubble carries the cancel button, and cancelling removes the
+  bubble and means the run is never transmitted when the connection
   recovers (issue #30).
 - Starting to talk while a reply is playing stops playback (spec 01 § State
   machine); a typed send does the same.

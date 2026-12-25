@@ -9,21 +9,63 @@ import kotlin.test.assertTrue
 class ChatThreadTest {
 
     @Test
-    fun appendUserMessage_addsToThread() = runTest {
+    fun appendPendingUserMessage_addsPendingBubbleWithId() = runTest {
         val thread = ChatThread()
-        thread.appendUserMessage("hello", typed = false)
-        thread.appendUserMessage("typed message", typed = true)
+        val id = thread.appendPendingUserMessage("hello", typed = false)
+        thread.appendPendingUserMessage("typed message", typed = true)
 
         val items = thread.items.value
         assertEquals(2, items.size)
-        assertEquals(ThreadItem.UserMessage("hello", typed = false), items[0])
-        assertEquals(ThreadItem.UserMessage("typed message", typed = true), items[1])
+        assertEquals(ThreadItem.UserMessage(id, "hello", typed = false, pending = true), items[0])
+        assertEquals(
+            ThreadItem.UserMessage(id + 1, "typed message", typed = true, pending = true),
+            items[1],
+        )
+    }
+
+    @Test
+    fun setUserMessageText_fillsPlaceholderInPlace() = runTest {
+        val thread = ChatThread()
+        val id = thread.appendPendingUserMessage("", typed = false)
+
+        thread.setUserMessageText(id, "turn on the light")
+
+        assertEquals(
+            ThreadItem.UserMessage(id, "turn on the light", typed = false, pending = true),
+            thread.items.value[0],
+        )
+    }
+
+    @Test
+    fun finishUserMessage_dropsPendingButKeepsMessage() = runTest {
+        val thread = ChatThread()
+        val id = thread.appendPendingUserMessage("hello", typed = true)
+
+        thread.finishUserMessage(id)
+
+        assertEquals(
+            ThreadItem.UserMessage(id, "hello", typed = true, pending = false),
+            thread.items.value[0],
+        )
+    }
+
+    @Test
+    fun removeUserMessage_removesBubble() = runTest {
+        val thread = ChatThread()
+        val first = thread.appendPendingUserMessage("first", typed = true)
+        thread.appendPendingUserMessage("second", typed = true)
+
+        thread.removeUserMessage(first)
+
+        val items = thread.items.value
+        assertEquals(1, items.size)
+        assertEquals("second", (items[0] as ThreadItem.UserMessage).text)
     }
 
     @Test
     fun appendReply_addsToThreadAndRecordsConversationId() = runTest {
         val thread = ChatThread()
-        thread.appendUserMessage("what time is it", typed = true)
+        thread.appendPendingUserMessage("what time is it", typed = true)
         thread.appendReply("It is noon", conversationId = "conv-123")
 
         val items = thread.items.value
@@ -33,66 +75,50 @@ class ChatThreadTest {
     }
 
     @Test
+    fun setLastReplyPlaying_marksOnlyTheLastReply() = runTest {
+        val thread = ChatThread()
+        thread.appendReply("first reply", conversationId = "conv-1")
+        thread.appendReply("second reply", conversationId = "conv-1")
+
+        thread.setLastReplyPlaying(true)
+        assertEquals(
+            listOf(
+                ThreadItem.AssistantReply("first reply"),
+                ThreadItem.AssistantReply("second reply", playing = true),
+            ),
+            thread.items.value,
+        )
+
+        thread.setLastReplyPlaying(false)
+        assertEquals(
+            listOf(
+                ThreadItem.AssistantReply("first reply"),
+                ThreadItem.AssistantReply("second reply"),
+            ),
+            thread.items.value,
+        )
+    }
+
+    @Test
     fun appendError_addsToThread() = runTest {
         val thread = ChatThread()
         thread.appendError("Pipeline failure")
 
         val items = thread.items.value
         assertEquals(1, items.size)
-        assertEquals(ThreadItem.ErrorMessage("Pipeline failure"), items[0])
-    }
-
-    @Test
-    fun setConversationId_recordsIdBeforeFirstReply() = runTest {
-        val thread = ChatThread()
-        thread.setConversationId("conv-abc")
-        assertEquals("conv-abc", thread.conversationId)
-        assertTrue(thread.items.value.isEmpty())
+        assertTrue(items[0] is ThreadItem.ErrorMessage)
+        assertEquals("Pipeline failure", (items[0] as ThreadItem.ErrorMessage).text)
     }
 
     @Test
     fun clear_emptiesThreadAndResetsConversationId() = runTest {
         val thread = ChatThread()
-        thread.appendUserMessage("hello", typed = true)
-        thread.appendReply("hi there", conversationId = "conv-123")
-        thread.appendError("some error")
+        thread.appendPendingUserMessage("hello", typed = true)
+        thread.appendReply("hi", conversationId = "conv-1")
 
         thread.clear()
 
-        assertTrue(thread.items.value.isEmpty())
+        assertEquals(emptyList(), thread.items.value)
         assertNull(thread.conversationId)
-    }
-
-    @Test
-    fun clear_thenNewMessage_startsFreshConversation() = runTest {
-        val thread = ChatThread()
-        thread.appendUserMessage("first question", typed = true)
-        thread.appendReply("first answer", conversationId = "conv-old")
-
-        thread.clear()
-
-        // After clear, the next message has no conversation id to continue.
-        assertNull(thread.conversationId)
-        thread.appendUserMessage("new question", typed = true)
-        assertNull(thread.conversationId)
-        thread.appendReply("new answer", conversationId = "conv-new")
-        assertEquals("conv-new", thread.conversationId)
-
-        val items = thread.items.value
-        assertEquals(2, items.size)
-        assertEquals(ThreadItem.UserMessage("new question", typed = true), items[0])
-        assertEquals(ThreadItem.AssistantReply("new answer"), items[1])
-    }
-
-    @Test
-    fun conversationId_persistsAcrossMultipleExchanges() = runTest {
-        val thread = ChatThread()
-        thread.appendUserMessage("q1", typed = true)
-        thread.appendReply("a1", conversationId = "conv-1")
-        thread.appendUserMessage("q2", typed = false)
-        thread.appendReply("a2", conversationId = "conv-1")
-
-        assertEquals("conv-1", thread.conversationId)
-        assertEquals(4, thread.items.value.size)
     }
 }

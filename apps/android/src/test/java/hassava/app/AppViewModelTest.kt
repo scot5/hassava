@@ -23,9 +23,11 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
- * ViewModel tests for a run that waits for the connection to recover
- * (issue #30): Cancel must retract it, at most one run waits, and a run
- * that is not cancelled dispatches when the connection recovers.
+ * ViewModel tests for a run that waits for the connection to recover and for
+ * the in-progress message bubbles (issue #30): Cancel retracts a waiting run
+ * and removes its bubble, at most one run waits, a run that is not cancelled
+ * dispatches when the connection recovers, and a voice placeholder fills in
+ * with its transcript in place.
  */
 class AppViewModelTest {
 
@@ -34,12 +36,13 @@ class AppViewModelTest {
         connect(vm, factory)
         dropConnection(vm, factory)
 
-        // A typed message is accepted while the connection is down and waits.
+        // A typed message is accepted while the connection is down and waits,
+        // visible as a pending bubble with a cancel button.
         assertTrue(vm.sendTyped("Turn off the lights"))
         runCurrent()
         assertTrue(vm.uiState.value.waitingForConnection)
         assertEquals(
-            listOf(ThreadItem.UserMessage("Turn off the lights", typed = true)),
+            listOf(ThreadItem.UserMessage(0, "Turn off the lights", typed = true, pending = true)),
             vm.uiState.value.thread,
         )
 
@@ -47,10 +50,11 @@ class AppViewModelTest {
         assertFalse(vm.sendTyped("And the bedroom?"))
         assertFalse(vm.startTalking())
 
-        // Cancel retracts the waiting run.
+        // Cancel retracts the waiting run and removes its bubble.
         vm.cancel()
         runCurrent()
         assertFalse(vm.uiState.value.waitingForConnection)
+        assertTrue(vm.uiState.value.thread.isEmpty())
 
         // The connection recovers: the cancelled run never dispatches.
         recoverConnection(factory)
@@ -71,10 +75,15 @@ class AppViewModelTest {
         connect(vm, factory)
         dropConnection(vm, factory)
 
-        // A hold-to-talk press is accepted while the connection is down.
+        // A hold-to-talk press is accepted while the connection is down and
+        // shows a pending placeholder bubble right away.
         assertTrue(vm.startTalking())
         runCurrent()
         assertTrue(vm.uiState.value.waitingForConnection)
+        assertEquals(
+            listOf(ThreadItem.UserMessage(0, "", typed = false, pending = true)),
+            vm.uiState.value.thread,
+        )
         vm.stopTalking()
 
         // At most one run waits: typed and voice submissions are refused.
@@ -84,6 +93,7 @@ class AppViewModelTest {
         vm.cancel()
         runCurrent()
         assertFalse(vm.uiState.value.waitingForConnection)
+        assertTrue(vm.uiState.value.thread.isEmpty())
 
         recoverConnection(factory)
         advanceTimeBy(5_000)
@@ -120,7 +130,7 @@ class AppViewModelTest {
         )
         val id = runCommand["id"]!!.jsonPrimitive.intOrNull!!
 
-        // HA answers: the reply lands in the thread and the run ends.
+        // HA answers: the bubble loses its cancel button and the reply lands.
         transport.serverSends("""{"id":$id,"type":"result","success":true,"result":null}""")
         transport.serverSends(
             """{"id":$id,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-1"},"timestamp":"t"}}""",
@@ -132,31 +142,94 @@ class AppViewModelTest {
         runCurrent()
 
         assertEquals(AssistStatus.IDLE, vm.uiState.value.status)
-        assertTrue(
-            vm.uiState.value.thread.contains(
+        assertEquals(
+            listOf(
+                ThreadItem.UserMessage(0, "Turn on the kitchen light", typed = true, pending = false),
                 ThreadItem.AssistantReply("The kitchen light is on"),
             ),
+            vm.uiState.value.thread,
         )
     }
 
     @Test
-    fun connectedSendDoesNotWaitAndCancelStillRetiresActiveRun() = runVmTest { factory, vm ->
+    fun connectedSendDoesNotWaitAndCancelRemovesBubble() = runVmTest { factory, vm ->
         val transport = connect(vm, factory)
 
-        // A send on a healthy connection never shows the waiting state.
+        // A send on a healthy connection never shows the waiting state, but
+        // the bubble is pending until the reply arrives.
         assertTrue(vm.sendTyped("Turn on the light"))
         runCurrent()
         assertFalse(vm.uiState.value.waitingForConnection)
         assertEquals(AssistStatus.PROCESSING, vm.uiState.value.status)
+        assertEquals(
+            listOf(ThreadItem.UserMessage(0, "Turn on the light", typed = true, pending = true)),
+            vm.uiState.value.thread,
+        )
 
-        // Cancel during the active run retires it through the core.
+        // Cancel retracts the active run through the core and removes the
+        // bubble from the thread.
         vm.cancel()
         runCurrent()
         assertEquals(AssistStatus.IDLE, vm.uiState.value.status)
+        assertTrue(vm.uiState.value.thread.isEmpty())
         assertEquals(
             1,
             transport.sentTexts().count { it.contains("unsubscribe_events") },
             "cancel must unsubscribe the run exactly once",
+        )
+    }
+
+    @Test
+    fun voicePlaceholderFillsWithTranscriptInPlace() = runVmTest { factory, vm ->
+        val transport = connect(vm, factory)
+
+        // The press shows a pending placeholder bubble with no text yet.
+        assertTrue(vm.startTalking())
+        runCurrent()
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        assertEquals(
+            listOf(ThreadItem.UserMessage(0, "", typed = false, pending = true)),
+            vm.uiState.value.thread,
+        )
+        val id = Json.parseToJsonElement(
+            transport.sentTexts().last { it.contains("assist_pipeline/run") },
+        ).jsonObject["id"]!!.jsonPrimitive.intOrNull!!
+
+        // HA starts the pipeline; the fake microphone is already released, so
+        // the end-of-speech byte goes out on its own.
+        transport.serverSends("""{"id":$id,"type":"result","success":true,"result":null}""")
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-1","runner_data":{"stt_binary_handler_id":3,"timeout":60}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-start","data":{"engine":"stt.x"},"timestamp":"t"}}""",
+        )
+        runCurrent()
+
+        // The transcript fills the placeholder in place, still pending.
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-end","data":{"stt_output":{"text":"Turn on the light"}},"timestamp":"t"}}""",
+        )
+        runCurrent()
+        assertEquals(
+            listOf(ThreadItem.UserMessage(0, "Turn on the light", typed = false, pending = true)),
+            vm.uiState.value.thread,
+        )
+
+        // The reply ends the bubble's pending state and joins the thread.
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"intent-end","data":{"intent_output":{"response":{"speech":{"plain":{"speech":"The light is on"}}},"conversation_id":"conv-1","continue_conversation":false}},"timestamp":"t"}}""",
+        )
+        transport.serverSends("""{"id":$id,"type":"event","event":{"type":"run-end","data":null,"timestamp":"t"}}""")
+        runCurrent()
+
+        assertEquals(AssistStatus.IDLE, vm.uiState.value.status)
+        assertEquals(
+            listOf(
+                ThreadItem.UserMessage(0, "Turn on the light", typed = false, pending = false),
+                ThreadItem.AssistantReply("The light is on"),
+            ),
+            vm.uiState.value.thread,
         )
     }
 
