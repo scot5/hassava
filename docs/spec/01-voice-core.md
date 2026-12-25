@@ -17,6 +17,7 @@ Shared Kotlin Multiplatform module. No UI and no direct platform calls. Targets:
 - Early development (milestone 2 app): the app takes the HA URL and a long-lived token in a settings screen and keeps them in the platform's secure storage (Android: EncryptedSharedPreferences, see `apps/android`), written as one committed profile so a partial write cannot pair a new endpoint with an old token. OAuth sign-in replaces the long-lived token later.
 - Support a local and a remote URL and pick whichever is reachable.
 - Reconnect automatically with increasing delay, then register again.
+- Command ids must strictly increase on the wire across one connection: HA rejects a message whose id is not greater than every previous one with `id_reuse`. When starting a run retires an earlier one, the retirement's `unsubscribe_events` is sent first, so its command id is allocated before the new run's id.
 
 ## Assist pipeline
 

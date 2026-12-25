@@ -111,9 +111,8 @@ class HaClient(
         deviceId: String? = null,
     ): Flow<PipelineEvent> = channelFlow {
         awaitConnected()
-        val id = mutex.withLock { ++lastCommandId }
         val messages = Channel<ServerMessage>(Channel.UNLIMITED)
-        beginRun(id, messages, null)
+        val id = beginRun(messages, null)
         updateStateIfCurrent(id) { it.copy(status = AssistStatus.PROCESSING, transcript = text, error = null) }
         var completed = false
         try {
@@ -160,11 +159,10 @@ class HaClient(
         deviceId: String? = null,
     ): Flow<PipelineEvent> = channelFlow {
         awaitConnected()
-        val id = mutex.withLock { ++lastCommandId }
         val messages = Channel<ServerMessage>(Channel.UNLIMITED)
         // Starting a run retires any active run, which stops a playing reply
         // (spec 01: starting to talk stops playback).
-        beginRun(id, messages, ActiveAudio(audioInput, audioOutput))
+        val id = beginRun(messages, ActiveAudio(audioInput, audioOutput))
         // Completed with the handler id once HA is ready to receive audio.
         val sttReady = CompletableDeferred<Int>()
         var audioJob: Job? = null
@@ -347,30 +345,44 @@ class HaClient(
      * Registers a run as the current one, retiring every previous run: their
      * message loops stop at the currency check, their audio endpoints stop,
      * and HA is asked to unsubscribe them. One run at a time (spec 01).
+     * Returns the new run's command id. The retirement unsubscribes get their
+     * command ids before this run's id is allocated: they are sent first, and
+     * HA requires message ids to increase on the wire (id_reuse, spec 01).
      */
-    private suspend fun beginRun(id: Int, messages: Channel<ServerMessage>, audio: ActiveAudio?) {
-        val (retired, oldAudio) = mutex.withLock {
-            val old = activeRuns.toList()
+    private suspend fun beginRun(messages: Channel<ServerMessage>, audio: ActiveAudio?): Int {
+        val plan = mutex.withLock {
+            val retired = activeRuns.toList()
             val previous = activeAudio
+            val unsubscribeIds = retired.map { ++lastCommandId }
+            val id = ++lastCommandId
             activeRuns.clear()
             activeRuns.add(id)
             currentRunId = id
             pending[id] = messages
             activeAudio = audio
-            old to previous
+            RunPlan(retired, previous, unsubscribeIds, id)
         }
-        oldAudio?.let { old ->
+        plan.previous?.let { old ->
             // Stop only endpoints the new run does not share; a caller that
             // reuses one instance across runs must not have its new recording
             // stopped by the retirement.
             if (old.input !== audio?.input) old.input.stop()
             if (old.output !== audio?.output) old.output.stop()
         }
-        for (oldId in retired) {
-            unsubscribe(oldId)
+        for ((oldId, commandId) in plan.retired.zip(plan.unsubscribeIds)) {
+            unsubscribe(commandId, oldId)
             mutex.withLock { pending[oldId] }?.close()
         }
+        return plan.id
     }
+
+    /** The outcome of [beginRun]'s atomic retire-and-register step. */
+    private data class RunPlan(
+        val retired: List<Int>,
+        val previous: ActiveAudio?,
+        val unsubscribeIds: List<Int>,
+        val id: Int,
+    )
 
     /**
      * Cleans up a finished run. When the run ended without HA confirming it
@@ -402,7 +414,11 @@ class HaClient(
     private suspend fun unsubscribe(runId: Int) {
         // unsubscribe_events needs its own fresh command id; the run id goes
         // in the "subscription" field.
-        val commandId = mutex.withLock { ++lastCommandId }
+        unsubscribe(mutex.withLock { ++lastCommandId }, runId)
+    }
+
+    /** Sends unsubscribe_events with a command id the caller already allocated. */
+    private suspend fun unsubscribe(commandId: Int, runId: Int) {
         try {
             sendCommand(HaFrame.Text(unsubscribeMessage(commandId, runId)))
         } catch (_: Exception) {

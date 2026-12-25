@@ -491,6 +491,43 @@ class HaClientTest {
     }
 
     @Test
+    fun interruptDuringPlaybackSendsIncreasingIds() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        val firstOutput = FakeAudioOutput()
+        val first = launch { client.runVoice(FakeAudioInput(), firstOutput).collect {} }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id1 = lastRunCommand(transport)["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends("""{"id":$id1,"type":"result","success":true,"result":null}""")
+        transport.serverSends(
+            """{"id":$id1,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-1","runner_data":{"stt_binary_handler_id":3}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id1,"type":"event","event":{"type":"stt-start","data":{},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id1,"type":"event","event":{"type":"tts-end","data":{"tts_output":{"url":"/api/tts_proxy/abc.mp3"}},"timestamp":"t"}}""",
+        )
+        awaitUntil { firstOutput.played.isNotEmpty() }
+
+        // Pressing hold-to-talk during the reply retires the first run: its
+        // unsubscribe goes out before the new run command. HA requires message
+        // ids to increase on the wire (id_reuse), so the sent ids must too.
+        val second = launch { client.runVoice(FakeAudioInput(), FakeAudioOutput()).collect {} }
+        awaitUntil { transport.sentTexts().count { it.contains("assist_pipeline/run") } >= 2 }
+        val ids = transport.sentTexts().mapNotNull { text ->
+            Json.parseToJsonElement(text).jsonObject["id"]?.jsonPrimitive?.intOrNull
+        }
+        assertEquals(ids.distinct().sorted(), ids, "message ids must increase on the wire")
+
+        val id2 = lastRunCommand(transport)["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends("""{"id":$id2,"type":"result","success":true,"result":null}""")
+        transport.serverSends("""{"id":$id2,"type":"event","event":{"type":"run-end","data":null,"timestamp":"t"}}""")
+        second.join()
+        first.join()
+    }
+
+    @Test
     fun retiredRunCannotUpdateState() = runTest {
         val factory = FakeTransportFactory()
         val (client, transport) = connectClient(factory)
