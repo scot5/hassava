@@ -1,0 +1,333 @@
+@file:OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+
+package hassava.core
+
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
+
+class HaClientTest {
+
+    @Test
+    fun connectsAndAuthenticates() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        assertEquals(AssistStatus.IDLE, client.state.value.status)
+        assertTrue(transport.sentTexts().any { it.contains("\"access_token\":\"TOKEN\"") })
+    }
+
+    @Test
+    fun invalidTokenRaisesLoginExpiredAndStopsRetrying() = runTest {
+        val factory = FakeTransportFactory()
+        val client = HaClient(
+            HaConfig("http://ha.local:8123", "BAD"),
+            factory,
+            backgroundScope,
+            reconnectInitialDelay = 10.milliseconds,
+            reconnectMaxDelay = 40.milliseconds,
+        )
+        client.start()
+        awaitUntil { factory.transports.isNotEmpty() }
+        val transport = factory.transports.last()
+        transport.serverSends("""{"type":"auth_required"}""")
+        awaitUntil { transport.sentTexts().isNotEmpty() }
+        transport.serverSends("""{"type":"auth_invalid","message":"Invalid access token"}""")
+        awaitUntil { client.state.value.error is HaError.LoginExpired }
+        advanceTimeBy(1_000)
+        runCurrent()
+        assertEquals(1, factory.connectCount)
+        assertEquals(AssistStatus.ERROR, client.state.value.status)
+    }
+
+    @Test
+    fun typedQuestionReturnsReply() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+
+        val events = mutableListOf<PipelineEvent>()
+        val collectJob = launch { client.runTyped("Turn on the kitchen light").toList(events) }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val command = lastRunCommand(transport)
+        assertEquals("intent", command["start_stage"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("intent", command["end_stage"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(
+            "Turn on the kitchen light",
+            command["input"]?.jsonObject?.get("text")?.jsonPrimitive?.contentOrNull,
+        )
+        val id = command["id"]!!.jsonPrimitive.intOrNull!!
+
+        transport.serverSends("""{"id":$id,"type":"result","success":true,"result":null}""")
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-1","runner_data":{"stt_binary_handler_id":null,"timeout":60}},"timestamp":"2026-01-01T00:00:00Z"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"intent-start","data":{"engine":"conversation.home_assistant","language":"en","intent_input":"Turn on the kitchen light"},"timestamp":"2026-01-01T00:00:01Z"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"intent-end","data":{"processed_locally":false,"intent_output":{"response":{"speech":{"plain":{"speech":"The kitchen light is on"}},"language":"en","response_type":"action_done"},"conversation_id":"conv-1","continue_conversation":false}},"timestamp":"2026-01-01T00:00:02Z"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-end","data":null,"timestamp":"2026-01-01T00:00:03Z"}}""",
+        )
+        collectJob.join()
+
+        assertTrue(events.contains(PipelineEvent.RunStarted("conv-1", "pid-1", "en")))
+        assertTrue(events.contains(PipelineEvent.ReplyReceived("The kitchen light is on", "conv-1", false)))
+        assertTrue(events.contains(PipelineEvent.RunFinished))
+        assertEquals(AssistStatus.IDLE, client.state.value.status)
+        assertEquals("The kitchen light is on", client.state.value.replyText)
+        assertEquals("Turn on the kitchen light", client.state.value.transcript)
+    }
+
+    @Test
+    fun followUpPassesConversationId() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+
+        val first = launch { client.runTyped("Turn on the light").collect {} }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id1 = lastRunCommand(transport)["id"]!!.jsonPrimitive.intOrNull!!
+        finishRun(transport, id1, "conv-1", "The light is on")
+        first.join()
+
+        val second = launch { client.runTyped("And the bedroom?", "conv-1").collect {} }
+        awaitUntil { transport.sentTexts().count { it.contains("assist_pipeline/run") } >= 2 }
+        val command2 = lastRunCommand(transport)
+        assertEquals("conv-1", command2["conversation_id"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(
+            "And the bedroom?",
+            command2["input"]?.jsonObject?.get("text")?.jsonPrimitive?.contentOrNull,
+        )
+        val id2 = command2["id"]!!.jsonPrimitive.intOrNull!!
+        finishRun(transport, id2, "conv-1", "The bedroom light is on")
+        second.join()
+    }
+
+    @Test
+    fun pipelineErrorEventSurfacesHaMessage() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        val events = mutableListOf<PipelineEvent>()
+        val job = launch { client.runTyped("Do something").toList(events) }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id = lastRunCommand(transport)["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends("""{"id":$id,"type":"result","success":true,"result":null}""")
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"error","data":{"code":"intent-failed","message":"Intent recognition failed"},"timestamp":"t"}}""",
+        )
+        job.join()
+        assertTrue(events.contains(PipelineEvent.Failed("intent-failed", "Intent recognition failed")))
+        val error = client.state.value.error
+        assertTrue(error is HaError.PipelineFailure)
+        assertEquals("intent-failed", error.code)
+        assertEquals(AssistStatus.ERROR, client.state.value.status)
+    }
+
+    @Test
+    fun failedResultSurfacesHaMessage() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        val events = mutableListOf<PipelineEvent>()
+        val job = launch { client.runTyped("Do something").toList(events) }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id = lastRunCommand(transport)["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends(
+            """{"id":$id,"type":"result","success":false,"error":{"code":"pipeline-not-found","message":"Pipeline not found: id=xyz"}}""",
+        )
+        job.join()
+        assertTrue(events.contains(PipelineEvent.Failed("pipeline-not-found", "Pipeline not found: id=xyz")))
+        assertTrue(client.state.value.error is HaError.PipelineFailure)
+    }
+
+    @Test
+    fun answersPingWithPong() = runTest {
+        val factory = FakeTransportFactory()
+        val (_, transport) = connectClient(factory)
+        transport.serverSends("""{"type":"ping"}""")
+        awaitUntil { transport.sentTexts().contains("""{"type":"pong"}""") }
+    }
+
+    @Test
+    fun reconnectsAfterConnectionLoss() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        transport.close()
+        awaitUntil { factory.connectCount >= 2 }
+        val second = factory.transports.last()
+        second.serverSends("""{"type":"auth_required"}""")
+        awaitUntil { second.sentTexts().isNotEmpty() }
+        second.serverSends("""{"type":"auth_ok"}""")
+        awaitUntil { client.state.value.status == AssistStatus.IDLE }
+        assertEquals(2, factory.connectCount)
+    }
+
+    @Test
+    fun retriesInitialConnectionWithBackoff() = runTest {
+        val factory = FakeTransportFactory().apply { failuresBeforeSuccess = 2 }
+        val client = HaClient(
+            HaConfig("http://ha.local:8123", "TOKEN"),
+            factory,
+            backgroundScope,
+            reconnectInitialDelay = 10.milliseconds,
+            reconnectMaxDelay = 40.milliseconds,
+        )
+        client.start()
+        awaitUntil { factory.transports.isNotEmpty() }
+        val transport = factory.transports.last()
+        transport.serverSends("""{"type":"auth_required"}""")
+        awaitUntil { transport.sentTexts().isNotEmpty() }
+        transport.serverSends("""{"type":"auth_ok"}""")
+        awaitUntil { client.state.value.status == AssistStatus.IDLE }
+        assertEquals(3, factory.connectCount)
+    }
+
+    @Test
+    fun activeRunEndsWhenConnectionDrops() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        val events = mutableListOf<PipelineEvent>()
+        val job = launch { client.runTyped("Hello").toList(events) }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        transport.close()
+        job.join()
+        assertTrue(events.contains(PipelineEvent.ConnectionLost))
+        assertEquals(AssistStatus.ERROR, client.state.value.status)
+        assertTrue(client.state.value.error is HaError.Unreachable)
+    }
+
+    @Test
+    fun cancelUnsubscribesActiveRun() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        val events = mutableListOf<PipelineEvent>()
+        val job = launch { client.runTyped("Long command").toList(events) }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id = lastRunCommand(transport)["id"]!!.jsonPrimitive.intOrNull!!
+        client.cancelActiveRun()
+        job.join()
+        awaitUntil { transport.sentTexts().any { it.contains("unsubscribe_events") } }
+        val unsubscribe = Json.parseToJsonElement(
+            transport.sentTexts().last { it.contains("unsubscribe_events") },
+        ).jsonObject
+        // HA requires a fresh command id and the run id as "subscription".
+        assertEquals("unsubscribe_events", unsubscribe["type"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(id, unsubscribe["subscription"]?.jsonPrimitive?.intOrNull)
+        val commandId = unsubscribe["id"]!!.jsonPrimitive.intOrNull!!
+        assertTrue(commandId != id)
+        awaitUntil { client.state.value.status == AssistStatus.IDLE }
+    }
+
+    @Test
+    fun stopFinishesActiveRunCollectors() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        val events = mutableListOf<PipelineEvent>()
+        val job = launch { client.runTyped("Long command").toList(events) }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        client.stop()
+        // The collector must finish instead of waiting on a dead connection.
+        withTimeout(5_000) { job.join() }
+        assertTrue(events.none { it == PipelineEvent.RunFinished })
+    }
+
+    @Test
+    fun questionDuringReconnectSurvivesFailedAttempt() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        factory.failuresBeforeSuccess = 1
+        transport.close()
+        runCurrent() // the drop is processed; the loop is in its backoff delay
+        val events = mutableListOf<PipelineEvent>()
+        val job = launch { client.runTyped("Hello").toList(events) }
+        runCurrent() // the question captures the pending connect signal and waits
+        advanceTimeBy(15) // first backoff (10 ms): this attempt fails once
+        runCurrent()
+        advanceTimeBy(25) // second backoff (20 ms): the next attempt connects
+        runCurrent()
+        assertEquals(2, factory.transports.size)
+        val second = factory.transports.last()
+        second.serverSends("""{"type":"auth_required"}""")
+        awaitUntil { second.sentTexts().isNotEmpty() }
+        second.serverSends("""{"type":"auth_ok"}""")
+        // The waiter held the signal across the failed attempt, so the
+        // authentication releases it and the question is sent.
+        awaitUntil { second.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id = lastRunCommand(second)["id"]!!.jsonPrimitive.intOrNull!!
+        finishRun(second, id, "conv-1", "Hi")
+        job.join()
+        assertTrue(events.contains(PipelineEvent.ReplyReceived("Hi", "conv-1", false)))
+    }
+
+    @Test
+    fun eventForCancelledRunIsIgnored() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        val job = launch { client.runTyped("Long command").collect {} }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id = lastRunCommand(transport)["id"]!!.jsonPrimitive.intOrNull!!
+        client.cancelActiveRun()
+        // The cancel coroutine closes the run channel; an event that arrives
+        // before the collector's cleanup must not reach the closed channel and
+        // must not disturb the connection.
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-end","data":null},"timestamp":"t"}""",
+        )
+        runCurrent()
+        job.join()
+        assertEquals(1, factory.connectCount)
+        assertEquals(AssistStatus.IDLE, client.state.value.status)
+    }
+
+    private suspend fun TestScope.connectClient(factory: FakeTransportFactory): Pair<HaClient, FakeTransport> {
+        val client = HaClient(
+            HaConfig("http://ha.local:8123", "TOKEN"),
+            factory,
+            backgroundScope,
+            reconnectInitialDelay = 10.milliseconds,
+            reconnectMaxDelay = 40.milliseconds,
+        )
+        client.start()
+        awaitUntil { factory.transports.isNotEmpty() }
+        val transport = factory.transports.last()
+        transport.serverSends("""{"type":"auth_required","ha_version":"2026.1.0"}""")
+        awaitUntil { transport.sentTexts().isNotEmpty() }
+        transport.serverSends("""{"type":"auth_ok","ha_version":"2026.1.0"}""")
+        awaitUntil { client.state.value.status == AssistStatus.IDLE }
+        return client to transport
+    }
+
+    private suspend fun finishRun(transport: FakeTransport, id: Int, conversationId: String, reply: String) {
+        transport.serverSends("""{"id":$id,"type":"result","success":true,"result":null}""")
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"$conversationId"},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"intent-end","data":{"intent_output":{"response":{"speech":{"plain":{"speech":"$reply"}}},"conversation_id":"$conversationId","continue_conversation":false}},"timestamp":"t"}}""",
+        )
+        transport.serverSends("""{"id":$id,"type":"event","event":{"type":"run-end","data":null,"timestamp":"t"}}""")
+    }
+
+    private fun lastRunCommand(transport: FakeTransport): JsonObject =
+        Json.parseToJsonElement(transport.sentTexts().last { it.contains("assist_pipeline/run") }).jsonObject
+}
+
+private suspend fun awaitUntil(condition: () -> Boolean) {
+    withTimeout(5_000) {
+        while (!condition()) delay(1)
+    }
+}

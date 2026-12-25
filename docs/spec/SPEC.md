@@ -41,18 +41,20 @@ A voice assistant client for Home Assistant (HA). HA stays the brain: it runs sp
 - **Existing pipeline is reused.** Clients hold no Mistral keys and contain no model-specific code.
 - **A custom HA integration is required.** Tool calls run inside HA, not in the client, so HA needs a component that forwards them to the right device.
 - **No MQTT.** The integration creates the entities, so a client needs one connection and one login, with no broker.
+- **Project name: hassava.** Modules and packages use it, for example `core/` with package `hassava.core`. The license is still open.
 
 ### Suggested repository layout
 
 ```
 core/             shared Kotlin library, no UI
+cli/              command-line test client (milestone 1)
 ui/               shared Compose UI (phone, tablet, desktop)
 apps/android/
 apps/wear/
 apps/desktop/     Windows and Linux
 cards/            web card templates
 ha-integration/   custom_components/<name>/
-specs/
+docs/spec/        these specs
 ```
 
 ## Capability list
@@ -114,7 +116,7 @@ Finish each one before starting the next.
 
 ## Open questions
 
-- Project name and license
+- License
 - Minimum HA version: the LLM tools API changes often, so pin one and test against it
 - Is elevated access on Android acceptable? See `02-device-control.md`
 - Which Linux desktops to support first (GNOME, KDE, Wayland or X11)

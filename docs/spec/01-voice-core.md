@@ -11,7 +11,7 @@ Shared Kotlin Multiplatform module. No UI and no direct platform calls. Targets:
 
 ## Connection
 
-- HA WebSocket API over `wss://`. Allow `ws://` only for local addresses, with a warning.
+- HA WebSocket API over `wss://`. Allow `ws://` only for local addresses, with a warning. Local means: `localhost`, `.local` names, the loopback literals (`127.0.0.0/8`, `::1`) and complete RFC 1918 IPv4 literals (`10/8`, `172.16/12`, `192.168/16`). A DNS name that merely starts with a range prefix is not local, and URLs with userinfo (`user:password@host`) are rejected, so the local-only check always sees the real destination host.
 - Sign in through HA's OAuth flow. A long-lived token is acceptable for early development only.
 - Store tokens in the platform's secure storage, never in plain files or logs.
 - Support a local and a remote URL and pick whichever is reachable.
@@ -42,7 +42,7 @@ Disconnected -> Idle -> Listening -> Processing -> Speaking -> Idle
 ```
 
 - Expose as a `StateFlow` with transcript, reply text, card and error.
-- Cancel works from every active state.
+- Cancel works from every active state. Cancelling an Assist run sends `unsubscribe_events` (a fresh command id, the run id as `subscription`) and returns to Idle without waiting for HA to acknowledge the cancellation. Decision 2026-12-25: fire-and-forget for now; waiting for the acknowledgment before returning to Idle is tracked as a follow-up issue.
 - Starting to talk while a reply is playing stops playback.
 
 ## Platform interfaces
@@ -64,12 +64,14 @@ interface DeviceController { /* see 02-device-control.md */ }
 
 ## Acceptance criteria
 
-- [ ] A typed question returns a reply in the command-line client
+- [x] A typed question returns a reply in the command-line client
 - [ ] A spoken English and a spoken Dutch command both work
-- [ ] A follow-up question keeps its context
-- [ ] The client recovers by itself after HA restarts
+- [x] A follow-up question keeps its context
+- [x] The client recovers by itself after HA restarts
 - [ ] Cancelling stops both recording and playback
-- [ ] Protocol code has unit tests against a fake WebSocket server
+- [x] Protocol code has unit tests against a fake WebSocket server
+
+Results, 2026-12-25: a typed reply, follow-up context, `:quit`, recovery after a Home Assistant restart, and a Dutch typed command were reported working against the owner's own Home Assistant (HA version not recorded). The Dutch result was typed text, so the spoken English/Dutch criterion stays open until the voice loop exists. The unit-test criterion was verified in the same session: 23 tests pass with `./gradlew :core:jvmTest` against a fake WebSocket.
 
 ## Later: raise to talk (Wear OS)
 

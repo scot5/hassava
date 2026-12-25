@@ -6,7 +6,7 @@ Guidance for agents working in this repository. Read this first, then the spec f
 
 A voice assistant client for Home Assistant (HA) on phone, tablet, PC and watch. HA stays the brain: it runs speech-to-text, the language model and text-to-speech. Each client is a voice endpoint and also a device that HA can control. [docs/spec/SPEC.md](docs/spec/SPEC.md) holds the architecture, the decisions, the capability list and the milestones. The specs are the source of truth.
 
-Work follows the milestones in SPEC.md, in order. The project starts at milestone 0, the watch feasibility tests. The only code so far is the probe app in `probe-watch/`, which is gitignored and exists only on the user's PC. The results in `docs/spec/00-watch-feasibility.md` show how far milestone 0 is.
+Work follows the milestones in SPEC.md, in order. The project starts at milestone 0, the watch feasibility tests. The code so far is the throwaway probe app in `probe-watch/` (gitignored, local only) and the milestone 1 modules `core/` (shared Kotlin Multiplatform library) and `cli/` (command-line test client). The results in `docs/spec/00-watch-feasibility.md` show how far milestone 0 is.
 
 ## Read the spec before you change code
 
@@ -31,10 +31,14 @@ Run the checks of every module you touched before you call a task done.
 | Module | Run in | Checks |
 | --- | --- | --- |
 | `probe-watch/` (local only) | `probe-watch/` | `./gradlew assembleDebug lintDebug` |
+| `core/` | repo root | `./gradlew :core:build :core:jvmTest` (no lint configured yet) |
+| `cli/` | repo root | `./gradlew :cli:build` (no lint configured yet) |
 
 When you add a module, add its build, lint and test commands to this table in the same change.
 
 Gradle needs `JAVA_HOME`. If it is not set, point it at a local JDK for the command, such as the `jbr` folder inside the IntelliJ IDEA install. The Android SDK path is in `local.properties`, which is not committed.
+
+Dependency versions are locked and artifacts are checksum-verified: each module has a committed `gradle.lockfile`, and `gradle/verification-metadata.xml` pins dependency checksums. After changing a version in `gradle/libs.versions.toml` or adding a dependency, regenerate both with `./gradlew --write-locks --write-verification-metadata sha256` and commit the updated files in the same change.
 
 ## Architecture rules
 
