@@ -45,6 +45,7 @@ Build option 1 first. Turning Wi-Fi off can cut the client off from HA, so send 
 - Run in the tray and start at login.
 - Delayed actions run on the PC itself, so they still fire if HA disconnects. Show a notification with a cancel button.
 - A sleeping PC cannot receive commands. Wake it with HA's Wake-on-LAN.
+- Milestone 4 scope (decided 2026-12-25): sleep, shutdown and restart on Windows and Linux (GNOME and KDE), the delayed countdown above, custom scripts defined in the app's settings and called by name, and push-to-talk on the PC itself. Lock stays a follow-up.
 
 ## Companion integration
 
@@ -54,6 +55,7 @@ Build option 1 first. Turning Wi-Fi off can cut the client off from HA, so send 
 - LLM tools, offered through HA's LLM API:
   - `control_client(target, command, arguments)`
   - `show_card(type, data)`, see `03-cards.md`
+  - `schedule_one_off(trigger, action)` — designed in `05-one-off-automations.md`, after milestone 4
 - `target` defaults to the client that started the conversation. If it is unclear, the assistant asks.
 - Offer only the tools relevant to the clients that are online.
 
