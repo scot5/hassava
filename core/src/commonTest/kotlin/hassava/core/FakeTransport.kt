@@ -10,7 +10,11 @@ internal class FakeTransport : HaTransport {
     private val incoming = Channel<HaFrame>(Channel.UNLIMITED)
     override val frames: Flow<HaFrame> = incoming.receiveAsFlow()
 
+    /** Optional hook run before each send; tests use it to gate a frame. */
+    var beforeSend: (suspend (HaFrame) -> Unit)? = null
+
     override suspend fun send(frame: HaFrame) {
+        beforeSend?.invoke(frame)
         sent.add(frame)
     }
 

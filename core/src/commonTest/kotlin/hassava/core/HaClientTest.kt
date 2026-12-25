@@ -2,6 +2,7 @@
 
 package hassava.core
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
@@ -587,6 +588,43 @@ class HaClientTest {
         assertTrue(client.state.value.error is HaError.MicPermissionMissing)
         // HA is told to stop the run instead of waiting for audio until its
         // pipeline timeout.
+        awaitUntil {
+            transport.sentTexts().any {
+                it.contains("unsubscribe_events") && it.contains("\"subscription\":$id")
+            }
+        }
+    }
+
+    @Test
+    fun collectorCancellationStillUnsubscribes() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        // Gate the unsubscribe send: the collector is cancelled while the
+        // cleanup tries to send, and the send must still reach HA.
+        val entered = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        transport.beforeSend = { frame ->
+            if ((frame as? HaFrame.Text)?.text?.contains("unsubscribe_events") == true) {
+                entered.complete(Unit)
+                gate.await()
+            }
+        }
+        val job = launch { client.runVoice(FakeAudioInput(), FakeAudioOutput()).collect {} }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id = lastRunCommand(transport)["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends("""{"id":$id,"type":"result","success":true,"result":null}""")
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-1","runner_data":{"stt_binary_handler_id":3}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-start","data":{},"timestamp":"t"}}""",
+        )
+        awaitUntil { client.state.value.status == AssistStatus.LISTENING }
+        job.cancel()
+        // The cleanup runs in the cancelled coroutine and reaches the gated
+        // send; only NonCancellable cleanup lets it through.
+        entered.await()
+        gate.complete(Unit)
         awaitUntil {
             transport.sentTexts().any {
                 it.contains("unsubscribe_events") && it.contains("\"subscription\":$id")

@@ -4,6 +4,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ProducerScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -17,6 +18,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -37,6 +40,11 @@ class HaClient(
     private val reconnectInitialDelay: Duration = 1.seconds,
     private val reconnectMaxDelay: Duration = 30.seconds,
 ) {
+    private companion object {
+        /** Bound on the unsubscribe send during run cleanup (finishRun). */
+        val UNSUBSCRIBE_TIMEOUT = 5.seconds
+    }
+
     private val _state = MutableStateFlow(AssistState())
     val state: StateFlow<AssistState> = _state.asStateFlow()
 
@@ -328,20 +336,26 @@ class HaClient(
      * Cleans up a finished run. When the run ended without HA confirming it
      * (microphone failure, collector gone) and HA still considers it active,
      * unsubscribe so HA does not wait for audio until its pipeline timeout.
+     * Runs under [NonCancellable]: the callers invoke this from `finally` in
+     * a possibly cancelled coroutine, where a suspending send would otherwise
+     * be cancelled before it reaches HA. The send gets a bounded timeout so a
+     * dead socket cannot hang the cleanup.
      */
     private suspend fun finishRun(id: Int, messages: Channel<ServerMessage>, completed: Boolean) {
-        val stillActive = mutex.withLock {
-            pending.remove(id)
-            val active = id in activeRuns
-            activeRuns.remove(id)
-            if (currentRunId == id) currentRunId = null
-            if (activeRuns.isEmpty()) activeAudio = null
-            active
+        withContext(NonCancellable) {
+            val stillActive = mutex.withLock {
+                pending.remove(id)
+                val active = id in activeRuns
+                activeRuns.remove(id)
+                if (currentRunId == id) currentRunId = null
+                if (activeRuns.isEmpty()) activeAudio = null
+                active
+            }
+            if (!completed && stillActive) {
+                withTimeoutOrNull(UNSUBSCRIBE_TIMEOUT) { unsubscribe(id) }
+            }
+            messages.close()
         }
-        if (!completed && stillActive) {
-            unsubscribe(id)
-        }
-        messages.close()
     }
 
     /** Best-effort unsubscribe of a run; HA stops the run on unsubscribe_events. */
