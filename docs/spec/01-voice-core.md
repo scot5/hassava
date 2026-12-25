@@ -85,6 +85,8 @@ Results, 2026-12-25 (milestone 2): a diagnostic voice run (start_stage `stt`, en
 
 Results, 2026-12-25 (milestone 2, on device): the owner reported a spoken English command, a spoken Dutch command, a follow-up question keeping context, and cancel working both while recording and during playback, on a OnePlus NE2213 running Android 16 (security patch 2026-06-01) against their HA 2026.12.3 with the `mistral_ai` STT engine. All voice-loop acceptance criteria above are now ticked on that report.
 
+Results, 2026-12-25 (milestone 2, on device, tablet): pressing hold-to-talk while a reply was playing first failed with `Pipeline failure [id_reuse]` — HA requires command ids to strictly increase on the wire, and the retirement unsubscribe went out with a higher id before the new run command (reproduced against the owner's HA 2026.12.3: old order rejected, fixed order accepted). After allocating ids in wire order, the owner reported the interrupt working on a Samsung Galaxy Tab S10 FE (SM-X620) running Android 17 (security patch 2026-12-05) against their HA 2026.12.3: the reply stops and a new run starts.
+
 ## Later: raise to talk (Wear OS)
 
 Raise the watch and speak, with no wake word or button.
