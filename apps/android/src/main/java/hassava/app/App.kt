@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -65,7 +66,7 @@ private fun SettingsScreen(state: UiState, viewModel: AppViewModel) {
     val tokenField = rememberTextFieldState(state.token)
     Scaffold { padding ->
         Column(
-            modifier = Modifier.padding(padding).padding(24.dp).fillMaxSize(),
+            modifier = Modifier.padding(padding).padding(24.dp).imePadding().fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Text("Connect to Home Assistant", style = MaterialTheme.typography.headlineSmall)
@@ -112,7 +113,7 @@ private fun TalkScreen(state: UiState, viewModel: AppViewModel) {
     var typedText by remember { mutableStateOf("") }
 
     Scaffold { padding ->
-        Column(modifier = Modifier.padding(padding).fillMaxSize()) {
+        Column(modifier = Modifier.padding(padding).imePadding().fillMaxSize()) {
             // Top bar: title, clear and settings actions.
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
