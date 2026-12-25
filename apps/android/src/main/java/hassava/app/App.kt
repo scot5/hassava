@@ -116,6 +116,17 @@ private fun TalkScreen(state: UiState, viewModel: AppViewModel) {
             state.transcript?.let { Text("You: $it") }
             state.replyText?.let { Text("HA: $it") }
             Spacer(Modifier.weight(1f))
+            // Cancel sits above the hold button: the button is anchored to the
+            // bottom of the screen, so adding or removing Cancel here never
+            // moves it out from under the user's finger mid-gesture.
+            if (busy) {
+                Button(
+                    onClick = viewModel::cancel,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Cancel")
+                }
+            }
             // The hold button stays mounted while a run is active: swapping it
             // for another composable mid-gesture would cancel the pointer
             // input and release the microphone immediately.
@@ -142,14 +153,6 @@ private fun TalkScreen(state: UiState, viewModel: AppViewModel) {
                 },
                 onRelease = viewModel::stopTalking,
             )
-            if (busy) {
-                Button(
-                    onClick = viewModel::cancel,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("Cancel")
-                }
-            }
             TextButton(onClick = viewModel::showSettings) {
                 Text("Settings")
             }
