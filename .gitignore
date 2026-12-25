@@ -1,6 +1,9 @@
 # Scratch files the skills write (issue bodies, replies, commit messages)
 .agents/tmp/
 
+# Throwaway watch probe app (docs/spec/00-watch-feasibility.md), kept local only
+/probe-watch/
+
 .gradle/
 .kotlin/
 build/
