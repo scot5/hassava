@@ -69,11 +69,17 @@ class ChatThread {
         }
     }
 
-    /** Ends a run's bubble: the cancel button goes away, the message stays. */
+    /** Ends a run's bubble: the cancel button goes away, the message stays.
+ * A voice placeholder that never received a transcript has nothing to
+ * show and is removed instead (issue #30). */
     fun finishUserMessage(id: Long) {
         _items.update { items ->
-            items.map { item ->
-                if (item is ThreadItem.UserMessage && item.id == id) item.copy(pending = false) else item
+            items.mapNotNull { item ->
+                if (item is ThreadItem.UserMessage && item.id == id) {
+                    if (item.text.isEmpty()) null else item.copy(pending = false)
+                } else {
+                    item
+                }
             }
         }
     }

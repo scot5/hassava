@@ -50,6 +50,16 @@ class ChatThreadTest {
     }
 
     @Test
+    fun finishUserMessage_removesPlaceholderThatNeverGotATranscript() = runTest {
+        val thread = ChatThread()
+        val id = thread.appendPendingUserMessage("", typed = false)
+
+        thread.finishUserMessage(id)
+
+        assertTrue(thread.items.value.isEmpty())
+    }
+
+    @Test
     fun removeUserMessage_removesBubble() = runTest {
         val thread = ChatThread()
         val first = thread.appendPendingUserMessage("first", typed = true)

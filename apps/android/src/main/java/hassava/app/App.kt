@@ -311,25 +311,29 @@ private fun ThreadItemBubble(item: ThreadItem, onCancel: () -> Unit) {
                     )
                     .padding(12.dp),
             ) {
-                Column {
-                    // A voice placeholder has no text yet: the busy animation
-                    // is its content until the transcript fills it in place.
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    // The busy animation sits left of the message, vertically
+                    // centered; a voice placeholder has no text yet, so the
+                    // animation is its content until the transcript fills in.
+                    if (item.pending) {
+                        BusyDots(color = MaterialTheme.colorScheme.onPrimaryContainer)
+                        Spacer(Modifier.width(8.dp))
+                    }
                     if (item.text.isNotEmpty()) {
                         Text(
                             text = item.text,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.weight(1f),
                         )
+                    } else {
+                        Spacer(Modifier.weight(1f))
                     }
                     if (item.pending) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            BusyDots(color = MaterialTheme.colorScheme.onPrimaryContainer)
-                            Spacer(Modifier.weight(1f))
-                            CancelGlyph(
-                                onClick = onCancel,
-                                contentDescription = "Cancel message",
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            )
-                        }
+                        CancelGlyph(
+                            onClick = onCancel,
+                            contentDescription = "Cancel message",
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
                     }
                 }
             }
@@ -347,23 +351,18 @@ private fun ThreadItemBubble(item: ThreadItem, onCancel: () -> Unit) {
                     )
                     .padding(12.dp),
             ) {
-                Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = item.text,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
                     )
                     if (item.playing) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.End,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            CancelGlyph(
-                                onClick = onCancel,
-                                contentDescription = "Stop playback",
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
+                        CancelGlyph(
+                            onClick = onCancel,
+                            contentDescription = "Stop playback",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
             }
