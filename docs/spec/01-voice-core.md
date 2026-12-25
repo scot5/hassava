@@ -68,15 +68,17 @@ Implemented for Android in `apps/android` (milestone 2): `AndroidAudioInput` (Au
 ## Acceptance criteria
 
 - [x] A typed question returns a reply in the command-line client
-- [ ] A spoken English and a spoken Dutch command both work
+- [x] A spoken English and a spoken Dutch command both work
 - [x] A follow-up question keeps its context
 - [x] The client recovers by itself after HA restarts
-- [ ] Cancelling stops both recording and playback
+- [x] Cancelling stops both recording and playback
 - [x] Protocol code has unit tests against a fake WebSocket server
 
 Results, 2026-12-25: a typed reply, follow-up context, `:quit`, recovery after a Home Assistant restart, and a Dutch typed command were reported working against the owner's own Home Assistant (HA version not recorded). The Dutch result was typed text, so the spoken English/Dutch criterion stays open until the voice loop exists. The unit-test criterion was verified in the same session: 23 tests pass with `./gradlew :core:jvmTest` against a fake WebSocket.
 
 Results, 2026-12-25 (milestone 2): a diagnostic voice run (start_stage `stt`, end_stage `stt`) against the owner's HA 2026.12.3 streamed raw PCM exactly as the app does, and the `mistral_ai` STT engine transcribed synthetic speech correctly — the WebSocket audio protocol is verified end to end. The app's own spoken run is still pending on-device verification; its first attempt failed because the hold gesture was cancelled mid-press (see the milestone 2 PR).
+
+Results, 2026-12-25 (milestone 2, on device): the owner reported a spoken English command, a spoken Dutch command, a follow-up question keeping context, and cancel working both while recording and during playback, on a OnePlus NE2213 running Android 16 (security patch 2026-06-01) against their HA 2026.12.3 with the `mistral_ai` STT engine. All voice-loop acceptance criteria above are now ticked on that report.
 
 ## Later: raise to talk (Wear OS)
 

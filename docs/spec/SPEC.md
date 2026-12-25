@@ -64,12 +64,12 @@ docs/spec/        these specs
 **V** = first version, **L** = later.
 
 ### Voice
-- [ ] V Push-to-talk with streamed audio
-- [ ] V Spoken reply and on-screen transcript
+- [x] V Push-to-talk with streamed audio
+- [x] V Spoken reply and on-screen transcript
 - [ ] V Typed input as an alternative
-- [ ] V Follow-up questions in the same conversation
-- [ ] V Cancel or interrupt a reply
-- [ ] V English and Dutch, through the existing assistant
+- [x] V Follow-up questions in the same conversation
+- [x] V Cancel or interrupt a reply
+- [x] V English and Dutch, through the existing assistant
 - [ ] L Raise to talk on the watch, without a wake word
 - [ ] L Wake word on tablet and PC
 
