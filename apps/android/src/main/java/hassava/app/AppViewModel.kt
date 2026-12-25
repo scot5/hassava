@@ -372,7 +372,9 @@ class AppViewModel(
             is PipelineEvent.TranscriptReceived ->
                 chatThread.setUserMessageText(bubbleId, event.text)
             is PipelineEvent.ReplyReceived -> {
-                finishBubble(bubbleId)
+                // The pending bubble keeps its cancel control through TTS
+                // preparation (status stays PROCESSING until tts-end sets
+                // SPEAKING); RunFinished or the collector's finally ends it.
                 chatThread.appendReply(event.text, event.conversationId)
             }
             is PipelineEvent.Failed -> {

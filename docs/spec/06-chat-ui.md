@@ -42,9 +42,10 @@ of spec 03 later: each reply can carry a card rendered as a thread item.
   separate Cancel button at the bottom. A voice run shows a placeholder
   bubble from the press; the transcript fills it in place when HA sends it.
   The reply ends the pending state. Cancelling removes the run's bubble from
-  the thread, and a cancelled run is never transmitted. A reply that is
-  playing offers a stop button on its bubble (spec 01: cancel works from
-  every active state).
+  the thread. A run cancelled while still waiting for the connection is never
+  transmitted; a connected run may already have sent its command, which
+  cancel cannot undo (spec 01). A reply that is playing offers a stop button
+  on its bubble (spec 01: cancel works from every active state).
 
 ## Layout
 
