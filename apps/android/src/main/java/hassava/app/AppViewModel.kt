@@ -106,6 +106,8 @@ class AppViewModel(
     fun startTalking(): Boolean {
         val c = client ?: return false
         if (isBusy(_uiState.value.status)) return false
+        // A stop left over from a previous run must not cut this run short.
+        audioInput.clearPendingStops()
         scope.launch {
             c.runVoice(audioInput, audioOutput, conversationId).collect { event ->
                 when (event) {

@@ -27,7 +27,7 @@ Start a run with `assist_pipeline/run`:
 | Voice | `stt` | `tts` |
 | Typed | `intent` | `intent` |
 
-- Audio: 16 kHz, 16-bit, mono PCM.
+- Audio: 16 kHz, 16-bit, mono PCM, streamed as raw frames with no container header. HA labels the stream as WAV in the STT metadata but passes the bytes through unchanged; a provider that needs a container (the `mistral_ai` STT integration) wraps the PCM itself. Verified against HA 2026.12.3 with the `mistral_ai` STT engine: a raw-PCM run transcribed synthetic speech correctly. An empty stream (the end-of-speech byte with no audio before it) makes that engine return an error result, which HA surfaces as `stt-stream-failed` "speech-to-text failed" without a log entry.
 - Wait for `stt-start` before sending audio.
 - Prefix every binary chunk with the `stt_binary_handler_id` byte from `run-start`. Send that byte alone to mark the end of speech.
 - Pass `conversation_id` to continue a conversation.
@@ -75,6 +75,8 @@ Implemented for Android in `apps/android` (milestone 2): `AndroidAudioInput` (Au
 - [x] Protocol code has unit tests against a fake WebSocket server
 
 Results, 2026-12-25: a typed reply, follow-up context, `:quit`, recovery after a Home Assistant restart, and a Dutch typed command were reported working against the owner's own Home Assistant (HA version not recorded). The Dutch result was typed text, so the spoken English/Dutch criterion stays open until the voice loop exists. The unit-test criterion was verified in the same session: 23 tests pass with `./gradlew :core:jvmTest` against a fake WebSocket.
+
+Results, 2026-12-25 (milestone 2): a diagnostic voice run (start_stage `stt`, end_stage `stt`) against the owner's HA 2026.12.3 streamed raw PCM exactly as the app does, and the `mistral_ai` STT engine transcribed synthetic speech correctly — the WebSocket audio protocol is verified end to end. The app's own spoken run is still pending on-device verification; its first attempt failed because the hold gesture was cancelled mid-press (see the milestone 2 PR).
 
 ## Later: raise to talk (Wear OS)
 

@@ -29,6 +29,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
@@ -115,29 +116,39 @@ private fun TalkScreen(state: UiState, viewModel: AppViewModel) {
             state.transcript?.let { Text("You: $it") }
             state.replyText?.let { Text("HA: $it") }
             Spacer(Modifier.weight(1f))
+            // The hold button stays mounted while a run is active: swapping it
+            // for another composable mid-gesture would cancel the pointer
+            // input and release the microphone immediately.
+            HoldToTalkButton(
+                label = when (state.status) {
+                    AssistStatus.LISTENING -> "Listening…"
+                    AssistStatus.PROCESSING -> "Processing…"
+                    AssistStatus.SPEAKING -> "Speaking…"
+                    else -> "Hold to talk"
+                },
+                onPress = {
+                    if (busy) {
+                        false
+                    } else if (ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.RECORD_AUDIO,
+                        ) == PackageManager.PERMISSION_GRANTED
+                    ) {
+                        viewModel.startTalking()
+                    } else {
+                        permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        false
+                    }
+                },
+                onRelease = viewModel::stopTalking,
+            )
             if (busy) {
                 Button(
                     onClick = viewModel::cancel,
-                    modifier = Modifier.fillMaxWidth().height(80.dp),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text("Cancel")
                 }
-            } else {
-                HoldToTalkButton(
-                    onPress = {
-                        if (ContextCompat.checkSelfPermission(
-                                context,
-                                Manifest.permission.RECORD_AUDIO,
-                            ) == PackageManager.PERMISSION_GRANTED
-                        ) {
-                            viewModel.startTalking()
-                        } else {
-                            permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                            false
-                        }
-                    },
-                    onRelease = viewModel::stopTalking,
-                )
             }
             TextButton(onClick = viewModel::showSettings) {
                 Text("Settings")
@@ -146,9 +157,13 @@ private fun TalkScreen(state: UiState, viewModel: AppViewModel) {
     }
 }
 
-/** A press-and-hold button: [onPress] on finger down, [onRelease] on finger up. */
+/** A press-and-hold button: [onPress] on finger down, [onRelease] on finger up.
+ * The callbacks are read through [rememberUpdatedState] so an ongoing gesture
+ * always uses the latest lambdas without restarting the pointer input. */
 @Composable
-private fun HoldToTalkButton(onPress: () -> Boolean, onRelease: () -> Unit) {
+private fun HoldToTalkButton(label: String, onPress: () -> Boolean, onRelease: () -> Unit) {
+    val pressState by rememberUpdatedState(onPress)
+    val releaseState by rememberUpdatedState(onRelease)
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -157,13 +172,13 @@ private fun HoldToTalkButton(onPress: () -> Boolean, onRelease: () -> Unit) {
             .pointerInput(Unit) {
                 awaitEachGesture {
                     awaitFirstDown()
-                    val started = onPress()
+                    val started = pressState()
                     waitForUpOrCancellation()
-                    if (started) onRelease()
+                    if (started) releaseState()
                 }
             },
         contentAlignment = Alignment.Center,
     ) {
-        Text("Hold to talk", color = MaterialTheme.colorScheme.onPrimary)
+        Text(label, color = MaterialTheme.colorScheme.onPrimary)
     }
 }

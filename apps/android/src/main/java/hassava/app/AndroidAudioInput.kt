@@ -87,6 +87,17 @@ class AndroidAudioInput(private val context: Context) : AudioInput {
         }
     }
 
+    /**
+     * Forgets stops recorded before any recording started. Called when a new
+     * run begins, so a stop left over from a run that ended before its audio
+     * started cannot cut the next run's audio short.
+     */
+    fun clearPendingStops() {
+        synchronized(lock) {
+            pendingStops = 0
+        }
+    }
+
     private companion object {
         const val RATE = 16000
         val CHANNEL = AudioFormat.CHANNEL_IN_MONO
