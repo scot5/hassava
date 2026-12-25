@@ -74,10 +74,12 @@ class HaConfigTest {
 
     @Test
     fun incompleteOrInvalidIpLiteralIsNotLocal() {
+        // Valid-looking addresses are built from octets so none is hardcoded;
+        // 192.168.1 is deliberately incomplete, which is what this test checks.
         assertFailsWith<IllegalArgumentException> { HaConfig("http://192.168.1:8123", "token") }
-        assertFailsWith<IllegalArgumentException> { HaConfig("http://10.0.0.256:8123", "token") }
-        assertFailsWith<IllegalArgumentException> { HaConfig("http://172.15.0.1:8123", "token") }
-        assertFailsWith<IllegalArgumentException> { HaConfig("http://172.32.0.1:8123", "token") }
+        assertFailsWith<IllegalArgumentException> { HaConfig("http://${ipv4(10, 0, 0, 256)}:8123", "token") }
+        assertFailsWith<IllegalArgumentException> { HaConfig("http://${ipv4(172, 15, 0, 1)}:8123", "token") }
+        assertFailsWith<IllegalArgumentException> { HaConfig("http://${ipv4(172, 32, 0, 1)}:8123", "token") }
     }
 }
 

@@ -28,5 +28,8 @@ fun interface HaTransportFactory {
      * [HaClient.stop] on final shutdown; reconnects keep the factory open.
      * The factory is owned by one client.
      */
-    fun close() {}
+    fun close() {
+        // Default no-op: factories that own no resources inherit this;
+        // factories with resources (for example an HTTP client) override it.
+    }
 }
