@@ -145,7 +145,7 @@ class AppViewModelTest {
         assertEquals(
             listOf(
                 ThreadItem.UserMessage(0, "Turn on the kitchen light", typed = true, pending = false),
-                ThreadItem.AssistantReply("The kitchen light is on"),
+                ThreadItem.AssistantReply(1, "The kitchen light is on"),
             ),
             vm.uiState.value.thread,
         )
@@ -227,7 +227,7 @@ class AppViewModelTest {
         assertEquals(
             listOf(
                 ThreadItem.UserMessage(0, "Turn on the light", typed = false, pending = false),
-                ThreadItem.AssistantReply("The light is on"),
+                ThreadItem.AssistantReply(1, "The light is on"),
             ),
             vm.uiState.value.thread,
         )

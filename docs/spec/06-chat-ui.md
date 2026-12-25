@@ -45,7 +45,9 @@ of spec 03 later: each reply can carry a card rendered as a thread item.
   the thread. A run cancelled while still waiting for the connection is never
   transmitted; a connected run may already have sent its command, which
   cancel cannot undo (spec 01). A reply that is playing offers a stop button
-  on its bubble (spec 01: cancel works from every active state).
+  on its bubble (spec 01: cancel works from every active state). Only the
+  active run's bubbles ever show a cancel or stop control — an old bubble's
+  button cannot cancel a newer run (issue #30).
 
 ## Layout
 

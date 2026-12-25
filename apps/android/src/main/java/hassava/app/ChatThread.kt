@@ -24,9 +24,15 @@ sealed interface ThreadItem {
     /**
      * The assistant's spoken reply, also shown as text. While [playing] is
      * true the reply is being spoken and the bubble offers a stop button
-     * (spec 01: cancel works from every active state).
+     * (spec 01: cancel works from every active state). [id] ties the reply
+     * to its run, so only the active run's reply ever shows the stop button
+     * (issue #30).
      */
-    data class AssistantReply(val text: String, val playing: Boolean = false) : ThreadItem
+    data class AssistantReply(
+        val id: Long,
+        val text: String,
+        val playing: Boolean = false,
+    ) : ThreadItem
 
     data class ErrorMessage(val text: String) : ThreadItem
 }
@@ -89,21 +95,28 @@ class ChatThread {
         _items.update { items -> items.filterNot { it is ThreadItem.UserMessage && it.id == id } }
     }
 
-    /** Appends the assistant's reply and records the conversation id for follow-ups. */
-    fun appendReply(text: String, conversationId: String) {
+    /** Appends the assistant's reply, records the conversation id for
+     * follow-ups, and returns the reply's id (issue #30). */
+    fun appendReply(text: String, conversationId: String): Long {
         this.conversationId = conversationId
-        _items.update { it + ThreadItem.AssistantReply(text) }
+        val id = nextId++
+        _items.update { it + ThreadItem.AssistantReply(id, text) }
+        return id
     }
 
-    /** Marks the last reply as playing or not, for the stop button (spec 01). */
-    fun setLastReplyPlaying(playing: Boolean) {
+    /**
+     * Marks the reply behind [id] as playing or not, for the stop button
+     * (spec 01). Every other reply is cleared, so only the active run's
+     * reply ever shows the stop button — an old reply cannot offer a
+     * control that cancels a newer run (issue #30). A null [id] clears all.
+     */
+    fun setReplyPlaying(id: Long?, playing: Boolean) {
         _items.update { items ->
-            val index = items.indexOfLast { it is ThreadItem.AssistantReply }
-            if (index < 0) {
-                items
-            } else {
-                items.mapIndexed { i, item ->
-                    if (i == index && item is ThreadItem.AssistantReply) item.copy(playing = playing) else item
+            items.map { item ->
+                if (item is ThreadItem.AssistantReply) {
+                    item.copy(playing = playing && item.id == id)
+                } else {
+                    item
                 }
             }
         }

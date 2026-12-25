@@ -122,6 +122,14 @@ class AppViewModel(
     private var activeBubbleId: Long? = null
 
     /**
+     * The reply bubble of the run currently in progress, or null when the
+     * active run has not delivered its reply yet (issue #30). Only this
+     * reply ever shows the stop button, so an old reply's control cannot
+     * cancel a newer run.
+     */
+    private var activeReplyId: Long? = null
+
+    /**
      * Identity token of the run that waits for the connection, or null when
      * no run waits (issue #30). A token, not the job, because a collector's
      * `finally` can run before its [Job] reference is assigned.
@@ -223,6 +231,8 @@ class AppViewModel(
         // away; the transcript fills it in place when HA sends it (#30).
         val bubbleId = chatThread.appendPendingUserMessage("", typed = false)
         activeBubbleId = bubbleId
+        activeReplyId = null
+        chatThread.setReplyPlaying(null, false)
         val generation = threadGeneration
         val token = Any()
         // A run accepted while the connection is down waits in the core's
@@ -276,6 +286,8 @@ class AppViewModel(
         // with a cancel button (issue #30).
         val bubbleId = chatThread.appendPendingUserMessage(trimmed, typed = true)
         activeBubbleId = bubbleId
+        activeReplyId = null
+        chatThread.setReplyPlaying(null, false)
         // Same waiting tracking as [startTalking] (issue #30).
         if (status == AssistStatus.ERROR) markWaiting(token)
         typedRunJob = viewModelScope.launch {
@@ -305,6 +317,7 @@ class AppViewModel(
     fun clearThread() {
         threadGeneration++
         activeBubbleId = null
+        activeReplyId = null
         voiceRunJob?.cancel()
         typedRunJob?.cancel()
         clearWaiting()
@@ -324,6 +337,8 @@ class AppViewModel(
     fun cancel() {
         activeBubbleId?.let { chatThread.removeUserMessage(it) }
         activeBubbleId = null
+        activeReplyId = null
+        chatThread.setReplyPlaying(null, false)
         voiceRunJob?.cancel()
         typedRunJob?.cancel()
         clearWaiting()
@@ -350,12 +365,16 @@ class AppViewModel(
     }
 
     /** Ends the bubble of the run behind [bubbleId]: the cancel button goes
-     * away, the message stays. Clears [activeBubbleId] only when it still
-     * points at this run, so a retiring run cannot finish a newer run's
-     * bubble (issue #30). */
+     * away, the message stays. Clears [activeBubbleId] and [activeReplyId]
+     * only when they still point at this run, so a retiring run cannot
+     * finish a newer run's bubbles (issue #30). */
     private fun finishBubble(bubbleId: Long) {
         chatThread.finishUserMessage(bubbleId)
-        if (activeBubbleId == bubbleId) activeBubbleId = null
+        if (activeBubbleId == bubbleId) {
+            activeBubbleId = null
+            activeReplyId = null
+            chatThread.setReplyPlaying(null, false)
+        }
     }
 
     /**
@@ -375,7 +394,7 @@ class AppViewModel(
                 // The pending bubble keeps its cancel control through TTS
                 // preparation (status stays PROCESSING until tts-end sets
                 // SPEAKING); RunFinished or the collector's finally ends it.
-                chatThread.appendReply(event.text, event.conversationId)
+                activeReplyId = chatThread.appendReply(event.text, event.conversationId)
             }
             is PipelineEvent.Failed -> {
                 finishBubble(bubbleId)
@@ -397,6 +416,7 @@ class AppViewModel(
         // discard their late events, like [clearThread] does.
         threadGeneration++
         activeBubbleId = null
+        activeReplyId = null
         voiceRunJob?.cancel()
         typedRunJob?.cancel()
         clearWaiting()
@@ -420,9 +440,14 @@ class AppViewModel(
                 ) {
                     clearWaiting()
                 }
-                // The playing reply's bubble offers a stop button (spec 01:
-                // cancel works from every active state).
-                chatThread.setLastReplyPlaying(state.status == AssistStatus.SPEAKING)
+                // The active run's reply bubble offers a stop button while
+                // speaking (spec 01: cancel works from every active state).
+                // Only the active run's reply is marked, so an old reply
+                // cannot offer a control that cancels a newer run (#30).
+                chatThread.setReplyPlaying(
+                    activeReplyId,
+                    state.status == AssistStatus.SPEAKING,
+                )
                 _uiState.update {
                     it.copy(
                         status = state.status,

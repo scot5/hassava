@@ -76,34 +76,45 @@ class ChatThreadTest {
     fun appendReply_addsToThreadAndRecordsConversationId() = runTest {
         val thread = ChatThread()
         thread.appendPendingUserMessage("what time is it", typed = true)
-        thread.appendReply("It is noon", conversationId = "conv-123")
+        val replyId = thread.appendReply("It is noon", conversationId = "conv-123")
 
         val items = thread.items.value
         assertEquals(2, items.size)
-        assertEquals(ThreadItem.AssistantReply("It is noon"), items[1])
+        assertEquals(ThreadItem.AssistantReply(replyId, "It is noon"), items[1])
         assertEquals("conv-123", thread.conversationId)
     }
 
     @Test
-    fun setLastReplyPlaying_marksOnlyTheLastReply() = runTest {
+    fun setReplyPlaying_marksOnlyTheTargetReply() = runTest {
         val thread = ChatThread()
-        thread.appendReply("first reply", conversationId = "conv-1")
-        thread.appendReply("second reply", conversationId = "conv-1")
+        val firstId = thread.appendReply("first reply", conversationId = "conv-1")
+        val secondId = thread.appendReply("second reply", conversationId = "conv-1")
 
-        thread.setLastReplyPlaying(true)
+        thread.setReplyPlaying(secondId, true)
         assertEquals(
             listOf(
-                ThreadItem.AssistantReply("first reply"),
-                ThreadItem.AssistantReply("second reply", playing = true),
+                ThreadItem.AssistantReply(firstId, "first reply"),
+                ThreadItem.AssistantReply(secondId, "second reply", playing = true),
             ),
             thread.items.value,
         )
 
-        thread.setLastReplyPlaying(false)
+        // Marking the first reply clears the second.
+        thread.setReplyPlaying(firstId, true)
         assertEquals(
             listOf(
-                ThreadItem.AssistantReply("first reply"),
-                ThreadItem.AssistantReply("second reply"),
+                ThreadItem.AssistantReply(firstId, "first reply", playing = true),
+                ThreadItem.AssistantReply(secondId, "second reply"),
+            ),
+            thread.items.value,
+        )
+
+        // A null id clears all.
+        thread.setReplyPlaying(null, false)
+        assertEquals(
+            listOf(
+                ThreadItem.AssistantReply(firstId, "first reply"),
+                ThreadItem.AssistantReply(secondId, "second reply"),
             ),
             thread.items.value,
         )
