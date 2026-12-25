@@ -9,7 +9,9 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import kotlin.time.Instant
 
 /** Messages the HA WebSocket API sends, parsed defensively. */
 internal sealed interface ServerMessage {
@@ -22,6 +24,8 @@ internal sealed interface ServerMessage {
         val success: Boolean,
         val errorCode: String?,
         val errorMessage: String?,
+        /** The "result" payload of a success message, when it is an object. */
+        val result: JsonObject? = null,
     ) : ServerMessage
     data class Event(val id: Int, val event: JsonObject) : ServerMessage
     data class ConnectionLost(val error: HaError) : ServerMessage
@@ -52,6 +56,7 @@ internal fun parseServerMessage(text: String): ServerMessage {
                 success = json["success"].bool() ?: false,
                 errorCode = error?.get("code").str(),
                 errorMessage = error?.get("message").str(),
+                result = json["result"].obj(),
             )
         }
         "event" -> {
@@ -183,3 +188,68 @@ internal fun unsubscribeMessage(commandId: Int, subscriptionId: Int): String = b
     put("type", "unsubscribe_events")
     put("subscription", subscriptionId)
 }.toString()
+
+/** Registration with the companion integration, once per connection (spec 02). */
+internal fun registerMessage(id: Int, info: ClientInfo, capabilities: Set<Capability>): String = buildJsonObject {
+    put("id", id)
+    put("type", "hassava/register")
+    put("client_id", info.clientId)
+    put("name", info.name)
+    put("platform", info.platform)
+    put("app_version", info.appVersion)
+    putJsonArray("capabilities") {
+        for (capability in capabilities) {
+            add(JsonPrimitive(capability.name.lowercase()))
+        }
+    }
+}.toString()
+
+/** Subscribes to the commands the integration pushes for this client (spec 02). */
+internal fun subscribeCommandsMessage(id: Int): String = buildJsonObject {
+    put("id", id)
+    put("type", "hassava/subscribe_commands")
+}.toString()
+
+/** The result of an executed command, sent back to the integration (spec 02). */
+internal fun commandResultMessage(id: Int, commandId: String, result: CommandResult): String = buildJsonObject {
+    put("id", id)
+    put("type", "hassava/command_result")
+    put("command_id", commandId)
+    when (result) {
+        CommandResult.Success -> put("result", "success")
+        CommandResult.NeedsUserAction -> put("result", "needs_user_action")
+        CommandResult.Unsupported -> put("result", "unsupported")
+        is CommandResult.Failed -> {
+            put("result", "failed")
+            put("error", result.reason)
+        }
+    }
+}.toString()
+
+/**
+ * Parses one command event of a hassava/subscribe_commands subscription
+ * (spec 02). Returns null for everything the client must drop: another event
+ * type, a malformed command, a missing or unparseable expiry, or an already
+ * expired command. A command without a trustworthy expiry never executes.
+ */
+internal fun parseCommandEvent(event: JsonObject, now: Instant): DeviceCommand? {
+    if (event["type"].str() != "command") return null
+    val command = event["command"].obj() ?: return null
+    val id = command["id"].str() ?: return null
+    val name = command["command"].str() ?: return null
+    if (id.isEmpty() || name.isEmpty()) return null
+    val expiresAt = command["expires_at"].str()?.let { parseInstantOrNull(it) } ?: return null
+    if (expiresAt <= now) return null
+    return DeviceCommand(
+        id = id,
+        name = name,
+        arguments = command["arguments"].obj() ?: JsonObject(emptyMap()),
+        expiresAt = expiresAt,
+    )
+}
+
+private fun parseInstantOrNull(text: String): Instant? = try {
+    Instant.parse(text)
+} catch (_: Exception) {
+    null
+}

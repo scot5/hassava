@@ -15,12 +15,18 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Instant
 
 class HaClientTest {
 
@@ -775,6 +781,420 @@ class HaClientTest {
         job.join()
         assertTrue(output.played.isEmpty())
     }
+
+    @Test
+    fun registersThenRunsPassDeviceId() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport, _) = connectRegisteredClient(factory)
+        val register = Json.parseToJsonElement(
+            transport.sentTexts().last { it.contains("hassava/register") },
+        ).jsonObject
+        assertEquals("cid-1", register["client_id"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("Test phone", register["name"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("android", register["platform"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("0.3", register["app_version"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("volume", register["capabilities"]?.jsonArray?.get(0)?.jsonPrimitive?.contentOrNull)
+
+        val job = launch { client.runTyped("Hi").collect {} }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val run = lastRunCommand(transport)
+        assertEquals("dev-123", run["device_id"]?.jsonPrimitive?.contentOrNull)
+        finishRun(transport, run["id"]!!.jsonPrimitive.intOrNull!!, "conv-1", "Hello")
+        job.join()
+    }
+
+    @Test
+    fun registrationFailureKeepsTheVoiceLoopWorking() = runTest {
+        val factory = FakeTransportFactory()
+        val client = HaClient(
+            HaConfig("http://ha.local:8123", "TOKEN"),
+            factory,
+            backgroundScope,
+            reconnectInitialDelay = 10.milliseconds,
+            reconnectMaxDelay = 40.milliseconds,
+            clientInfo = ClientInfo("cid-1", "Test phone", "android", "0.3"),
+            deviceController = FakeDeviceController(),
+        )
+        client.start()
+        awaitUntil { factory.transports.isNotEmpty() }
+        val transport = factory.transports.last()
+        transport.serverSends("""{"type":"auth_required","ha_version":"2026.12.3"}""")
+        awaitUntil { transport.sentTexts().isNotEmpty() }
+        transport.serverSends("""{"type":"auth_ok","ha_version":"2026.12.3"}""")
+        awaitUntil { transport.sentTexts().any { it.contains("hassava/register") } }
+        val register = Json.parseToJsonElement(
+            transport.sentTexts().last { it.contains("hassava/register") },
+        ).jsonObject
+        val registerId = register["id"]!!.jsonPrimitive.intOrNull!!
+        // The integration is not installed: HA answers unknown_command.
+        transport.serverSends(
+            """{"id":$registerId,"type":"result","success":false,"error":{"code":"unknown_command","message":"Unknown command."}}""",
+        )
+        advanceTimeBy(100)
+        runCurrent()
+        assertTrue(transport.sentTexts().none { it.contains("hassava/subscribe_commands") })
+
+        // The voice loop still works, without a device id.
+        val job = launch { client.runTyped("Hi").collect {} }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val run = lastRunCommand(transport)
+        assertNull(run["device_id"])
+        finishRun(transport, run["id"]!!.jsonPrimitive.intOrNull!!, "conv-1", "Hello")
+        job.join()
+        assertEquals(AssistStatus.IDLE, client.state.value.status)
+    }
+
+    @Test
+    fun executesPushedCommandAndReportsTheResult() = runTest {
+        val factory = FakeTransportFactory()
+        val controller = FakeDeviceController()
+        val (_, transport, subscriptionId) = connectRegisteredClient(factory, controller)
+        transport.serverSends(
+            commandEvent(subscriptionId, "cmd-1", "volume.set", """{"volume":0.3}""", "2026-12-25T12:05:00Z"),
+        )
+        awaitUntil { controller.executed.isNotEmpty() }
+        assertEquals("cmd-1", controller.executed[0].id)
+        assertEquals("volume.set", controller.executed[0].name)
+        awaitUntil { transport.sentTexts().any { it.contains("hassava/command_result") } }
+        val result = Json.parseToJsonElement(
+            transport.sentTexts().last { it.contains("hassava/command_result") },
+        ).jsonObject
+        assertEquals("cmd-1", result["command_id"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("success", result["result"]?.jsonPrimitive?.contentOrNull)
+    }
+
+    @Test
+    fun failedCommandReportsTheReason() = runTest {
+        val factory = FakeTransportFactory()
+        val controller = FakeDeviceController(result = CommandResult.Failed("stream busy"))
+        val (_, transport, subscriptionId) = connectRegisteredClient(factory, controller)
+        transport.serverSends(
+            commandEvent(subscriptionId, "cmd-1", "volume.set", "{}", "2026-12-25T12:05:00Z"),
+        )
+        awaitUntil { transport.sentTexts().any { it.contains("hassava/command_result") } }
+        val result = Json.parseToJsonElement(
+            transport.sentTexts().last { it.contains("hassava/command_result") },
+        ).jsonObject
+        assertEquals("failed", result["result"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("stream busy", result["error"]?.jsonPrimitive?.contentOrNull)
+    }
+
+    @Test
+    fun dropsExpiredAndDuplicateCommands() = runTest {
+        val factory = FakeTransportFactory()
+        val controller = FakeDeviceController()
+        val (_, transport, subscriptionId) = connectRegisteredClient(factory, controller)
+        // Expired before the fake clock's now (12:00): dropped unexecuted.
+        transport.serverSends(
+            commandEvent(subscriptionId, "cmd-old", "volume.set", "{}", "2026-12-25T11:00:00Z"),
+        )
+        transport.serverSends(
+            commandEvent(subscriptionId, "cmd-1", "volume.set", "{}", "2026-12-25T12:05:00Z"),
+        )
+        // Duplicate id: ignored (spec 02).
+        transport.serverSends(
+            commandEvent(subscriptionId, "cmd-1", "volume.set", "{}", "2026-12-25T12:05:00Z"),
+        )
+        awaitUntil { controller.executed.size == 1 }
+        advanceTimeBy(100)
+        runCurrent()
+        assertEquals(1, controller.executed.size)
+        assertEquals("cmd-1", controller.executed[0].id)
+        assertEquals(1, transport.sentTexts().count { it.contains("hassava/command_result") })
+    }
+
+    @Test
+    fun reconnectRegistersAgain() = runTest {
+        val factory = FakeTransportFactory()
+        val (_, transport, _) = connectRegisteredClient(factory)
+        transport.close()
+        awaitUntil { factory.transports.size >= 2 }
+        val transport2 = factory.transports.last()
+        transport2.serverSends("""{"type":"auth_required","ha_version":"2026.12.3"}""")
+        awaitUntil { transport2.sentTexts().isNotEmpty() }
+        transport2.serverSends("""{"type":"auth_ok","ha_version":"2026.12.3"}""")
+        awaitUntil { transport2.sentTexts().any { it.contains("hassava/register") } }
+    }
+
+    @Test
+    fun subscribeAckTimeoutRetriesWithFreshId() = runTest {
+        val factory = FakeTransportFactory()
+        val controller = FakeDeviceController()
+        val (_, transport, firstSubscriptionId) = connectRegisteredClient(
+            factory, controller, answerSubscribe = false,
+        )
+        // The subscribe acknowledgement is lost. After the session timeout
+        // the client retries with a fresh, higher message id: HA records the
+        // subscription before it answers, so giving up would lose command
+        // delivery until the next reconnect (spec 02).
+        advanceTimeBy(11_000)
+        runCurrent()
+        awaitUntil {
+            transport.sentTexts().count { it.contains("hassava/subscribe_commands") } >= 2
+        }
+        val subscribes = transport.sentTexts()
+            .filter { it.contains("hassava/subscribe_commands") }
+            .map { Json.parseToJsonElement(it).jsonObject }
+        val firstId = subscribes[0]["id"]!!.jsonPrimitive.intOrNull!!
+        val secondId = subscribes[1]["id"]!!.jsonPrimitive.intOrNull!!
+        assertEquals(firstSubscriptionId, firstId)
+        assertTrue(secondId > firstId)
+        // Answer the retry: command delivery works again on the new id.
+        transport.serverSends("""{"id":$secondId,"type":"result","success":true}""")
+        transport.serverSends(
+            commandEvent(secondId, "cmd-1", "volume.set", "{}", "2026-12-25T12:05:00Z"),
+        )
+        awaitUntil { controller.executed.isNotEmpty() }
+        assertEquals("cmd-1", controller.executed[0].id)
+    }
+
+    @Test
+    fun registerAckTimeoutRetriesWithFreshId() = runTest {
+        val factory = FakeTransportFactory()
+        val client = HaClient(
+            HaConfig("http://ha.local:8123", "TOKEN"),
+            factory,
+            backgroundScope,
+            reconnectInitialDelay = 10.milliseconds,
+            reconnectMaxDelay = 40.milliseconds,
+            clientInfo = ClientInfo("cid-1", "Test phone", "android", "0.3"),
+            deviceController = FakeDeviceController(),
+            clock = FakeClock(Instant.parse("2026-12-25T12:00:00Z")),
+            reRegisterInterval = 1.hours,
+        )
+        client.start()
+        awaitUntil { factory.transports.isNotEmpty() }
+        val transport = factory.transports.last()
+        transport.serverSends("""{"type":"auth_required","ha_version":"2026.12.3"}""")
+        awaitUntil { transport.sentTexts().isNotEmpty() }
+        transport.serverSends("""{"type":"auth_ok","ha_version":"2026.12.3"}""")
+        awaitUntil { transport.sentTexts().any { it.contains("hassava/register") } }
+        // The register acknowledgement is lost: retry with a fresh id.
+        advanceTimeBy(11_000)
+        runCurrent()
+        awaitUntil { transport.sentTexts().count { it.contains("hassava/register") } >= 2 }
+        val registers = transport.sentTexts()
+            .filter { it.contains("hassava/register") }
+            .map { Json.parseToJsonElement(it).jsonObject }
+        val firstId = registers[0]["id"]!!.jsonPrimitive.intOrNull!!
+        val secondId = registers[1]["id"]!!.jsonPrimitive.intOrNull!!
+        assertTrue(secondId > firstId)
+        // Answer the retry: registration completes and the client subscribes.
+        transport.serverSends(
+            """{"id":$secondId,"type":"result","success":true,"result":{"device_id":"dev-123"}}""",
+        )
+        awaitUntil { transport.sentTexts().any { it.contains("hassava/subscribe_commands") } }
+    }
+
+    @Test
+    fun duplicateCommandIdIsIgnoredUntilItExpires() = runTest {
+        val factory = FakeTransportFactory()
+        val controller = FakeDeviceController()
+        val (_, transport, subscriptionId) = connectRegisteredClient(factory, controller)
+        // More commands than the old fixed-size dedup window held: every id
+        // stays remembered until its command expires (spec 02), so a replay
+        // inside the expiry window is still dropped.
+        repeat(70) { round ->
+            transport.serverSends(
+                commandEvent(subscriptionId, "cmd-$round", "volume.set", "{}", "2026-12-25T12:05:00Z"),
+            )
+        }
+        awaitUntil { controller.executed.size == 70 }
+        transport.serverSends(
+            commandEvent(subscriptionId, "cmd-0", "volume.set", "{}", "2026-12-25T12:05:00Z"),
+        )
+        advanceTimeBy(100)
+        runCurrent()
+        assertEquals(70, controller.executed.size)
+        assertEquals(70, transport.sentTexts().count { it.contains("hassava/command_result") })
+    }
+
+    @Test
+    fun registersAgainWhileConnected() = runTest {
+        val factory = FakeTransportFactory()
+        val controller = FakeDeviceController()
+        val (_, transport, _) = connectRegisteredClient(
+            factory, controller, reRegisterInterval = 200.milliseconds,
+        )
+        assertEquals(1, transport.sentTexts().count { it.contains("hassava/register") })
+        // The re-register interval elapses while the socket stays open: the
+        // client registers again, so an integration reload that dropped the
+        // sessions cannot starve it of command delivery (spec 02).
+        advanceTimeBy(300)
+        runCurrent()
+        awaitUntil { transport.sentTexts().count { it.contains("hassava/register") } >= 2 }
+        val registers = transport.sentTexts()
+            .filter { it.contains("hassava/register") }
+            .map { Json.parseToJsonElement(it).jsonObject }
+        val secondId = registers[1]["id"]!!.jsonPrimitive.intOrNull!!
+        // Answer the re-register: the client subscribes again.
+        transport.serverSends(
+            """{"id":$secondId,"type":"result","success":true,"result":{"device_id":"dev-123"}}""",
+        )
+        awaitUntil { transport.sentTexts().count { it.contains("hassava/subscribe_commands") } >= 2 }
+    }
+
+    @Test
+    fun duplicateCommandIdSurvivesReregistration() = runTest {
+        val factory = FakeTransportFactory()
+        val controller = FakeDeviceController()
+        val (_, transport, subscriptionId) = connectRegisteredClient(
+            factory, controller, reRegisterInterval = 200.milliseconds,
+        )
+        transport.serverSends(
+            commandEvent(subscriptionId, "cmd-1", "volume.set", "{}", "2026-12-25T12:05:00Z"),
+        )
+        awaitUntil { controller.executed.size == 1 }
+        // The re-register interval elapses: answer the new register and
+        // subscribe so command collection restarts on a new subscription.
+        advanceTimeBy(300)
+        runCurrent()
+        awaitUntil { transport.sentTexts().count { it.contains("hassava/register") } >= 2 }
+        val registers = transport.sentTexts()
+            .filter { it.contains("hassava/register") }
+            .map { Json.parseToJsonElement(it).jsonObject }
+        val secondRegisterId = registers[1]["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends(
+            """{"id":$secondRegisterId,"type":"result","success":true,"result":{"device_id":"dev-123"}}""",
+        )
+        awaitUntil { transport.sentTexts().count { it.contains("hassava/subscribe_commands") } >= 2 }
+        val subscribes = transport.sentTexts()
+            .filter { it.contains("hassava/subscribe_commands") }
+            .map { Json.parseToJsonElement(it).jsonObject }
+        val secondSubscriptionId = subscribes[1]["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends("""{"id":$secondSubscriptionId,"type":"result","success":true}""")
+        // Replay the same command id on the new subscription, still inside
+        // its expiry window: the dedup state survives re-registration, so
+        // the replay is dropped (spec 02).
+        transport.serverSends(
+            commandEvent(secondSubscriptionId, "cmd-1", "volume.set", "{}", "2026-12-25T12:05:00Z"),
+        )
+        advanceTimeBy(100)
+        runCurrent()
+        assertEquals(1, controller.executed.size)
+    }
+
+    @Test
+    fun failedReregisterRetriesAtNextInterval() = runTest {
+        val factory = FakeTransportFactory()
+        val controller = FakeDeviceController()
+        val (_, transport, _) = connectRegisteredClient(
+            factory, controller, reRegisterInterval = 200.milliseconds,
+        )
+        // The periodic re-register lands while the integration is unloaded.
+        advanceTimeBy(300)
+        runCurrent()
+        awaitUntil { transport.sentTexts().count { it.contains("hassava/register") } >= 2 }
+        val registers = transport.sentTexts()
+            .filter { it.contains("hassava/register") }
+            .map { Json.parseToJsonElement(it).jsonObject }
+        val secondRegisterId = registers[1]["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends(
+            """{"id":$secondRegisterId,"type":"result","success":false,"error":{"code":"not_loaded","message":"hassava is not set up"}}""",
+        )
+        // The client must not give up: at the next interval it registers
+        // again, and once the integration is back, command delivery resumes.
+        advanceTimeBy(300)
+        runCurrent()
+        awaitUntil { transport.sentTexts().count { it.contains("hassava/register") } >= 3 }
+        val allRegisters = transport.sentTexts()
+            .filter { it.contains("hassava/register") }
+            .map { Json.parseToJsonElement(it).jsonObject }
+        val thirdRegisterId = allRegisters[2]["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends(
+            """{"id":$thirdRegisterId,"type":"result","success":true,"result":{"device_id":"dev-123"}}""",
+        )
+        awaitUntil { transport.sentTexts().count { it.contains("hassava/subscribe_commands") } >= 2 }
+    }
+
+    @Test
+    fun sessionMessagesAndRunsKeepIncreasingIds() = runTest {
+        val factory = FakeTransportFactory()
+        val controller = FakeDeviceController()
+        val (client, transport, subscriptionId) = connectRegisteredClient(factory, controller)
+        // Widen every race window: each send yields once, so a command
+        // result and a run start interleave differently every round.
+        transport.beforeSend = { frame ->
+            if (frame is HaFrame.Text) delay(1)
+        }
+        repeat(20) { round ->
+            transport.serverSends(
+                commandEvent(subscriptionId, "cmd-$round", "volume.set", "{}", "2026-12-25T12:05:00Z"),
+            )
+            val job = launch { client.runTyped("Hi $round").collect {} }
+            awaitUntil {
+                transport.sentTexts().count { it.contains("assist_pipeline/run") } > round
+            }
+            val run = lastRunCommand(transport)
+            finishRun(transport, run["id"]!!.jsonPrimitive.intOrNull!!, "conv-1", "Hello")
+            job.join()
+        }
+        // Spec 01: ids strictly increase on the wire across one connection,
+        // whatever senders interleave.
+        val ids = transport.sentTexts().mapNotNull { text ->
+            Json.parseToJsonElement(text).jsonObject["id"]?.jsonPrimitive?.intOrNull
+        }
+        assertEquals(ids.size, ids.toSet().size)
+        assertEquals(ids.sorted(), ids)
+    }
+
+    /**
+     * Connects a client that registers with the integration, answers the
+     * register and subscribe commands, and returns the client, the transport
+     * and the subscription id commands arrive on.
+     */
+    private suspend fun TestScope.connectRegisteredClient(
+        factory: FakeTransportFactory,
+        controller: FakeDeviceController = FakeDeviceController(),
+        clock: Clock = FakeClock(Instant.parse("2026-12-25T12:00:00Z")),
+        reRegisterInterval: Duration = 1.hours,
+        answerSubscribe: Boolean = true,
+    ): Triple<HaClient, FakeTransport, Int> {
+        val client = HaClient(
+            HaConfig("http://ha.local:8123", "TOKEN"),
+            factory,
+            backgroundScope,
+            reconnectInitialDelay = 10.milliseconds,
+            reconnectMaxDelay = 40.milliseconds,
+            clientInfo = ClientInfo("cid-1", "Test phone", "android", "0.3"),
+            deviceController = controller,
+            clock = clock,
+            reRegisterInterval = reRegisterInterval,
+        )
+        client.start()
+        awaitUntil { factory.transports.isNotEmpty() }
+        val transport = factory.transports.last()
+        transport.serverSends("""{"type":"auth_required","ha_version":"2026.12.3"}""")
+        awaitUntil { transport.sentTexts().isNotEmpty() }
+        transport.serverSends("""{"type":"auth_ok","ha_version":"2026.12.3"}""")
+        awaitUntil { client.state.value.status == AssistStatus.IDLE }
+        awaitUntil { transport.sentTexts().any { it.contains("hassava/register") } }
+        val register = Json.parseToJsonElement(
+            transport.sentTexts().last { it.contains("hassava/register") },
+        ).jsonObject
+        val registerId = register["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends(
+            """{"id":$registerId,"type":"result","success":true,"result":{"device_id":"dev-123"}}""",
+        )
+        awaitUntil { transport.sentTexts().any { it.contains("hassava/subscribe_commands") } }
+        val subscribe = Json.parseToJsonElement(
+            transport.sentTexts().last { it.contains("hassava/subscribe_commands") },
+        ).jsonObject
+        val subscriptionId = subscribe["id"]!!.jsonPrimitive.intOrNull!!
+        if (answerSubscribe) {
+            transport.serverSends("""{"id":$subscriptionId,"type":"result","success":true}""")
+        }
+        return Triple(client, transport, subscriptionId)
+    }
+
+    private fun commandEvent(
+        subscriptionId: Int,
+        commandId: String,
+        name: String,
+        arguments: String,
+        expiresAt: String,
+    ): String =
+        """{"id":$subscriptionId,"type":"event","event":{"type":"command","command":{"id":"$commandId","command":"$name","arguments":$arguments,"expires_at":"$expiresAt"}}}"""
 
     private suspend fun TestScope.connectClient(factory: FakeTransportFactory): Pair<HaClient, FakeTransport> {
         val client = HaClient(

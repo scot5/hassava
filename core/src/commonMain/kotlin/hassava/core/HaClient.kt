@@ -21,8 +21,11 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
+import kotlin.time.Clock
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 
 /**
  * Connection to one Home Assistant instance: authentication, typed-text Assist
@@ -39,10 +42,22 @@ class HaClient(
     private val scope: CoroutineScope,
     private val reconnectInitialDelay: Duration = 1.seconds,
     private val reconnectMaxDelay: Duration = 30.seconds,
+    /** When set, the client registers with the companion integration on every connection (spec 02). */
+    private val clientInfo: ClientInfo? = null,
+    private val deviceController: DeviceController? = null,
+    private val clock: Clock = Clock.System,
+    /** How often a connected client registers again, so an integration reload cannot starve it (spec 02). */
+    private val reRegisterInterval: Duration = 5.minutes,
 ) {
     private companion object {
         /** Bound on the unsubscribe send during run cleanup (finishRun). */
         val UNSUBSCRIBE_TIMEOUT = 5.seconds
+
+        /** Bound on the register and subscribe answers of the integration (spec 02). */
+        val SESSION_TIMEOUT = 10.seconds
+
+        /** Attempts for a register or subscribe whose acknowledgement is lost (spec 02). */
+        const val MAX_SESSION_ATTEMPTS = 3
     }
 
     private val _state = MutableStateFlow(AssistState())
@@ -58,6 +73,10 @@ class HaClient(
     private var activeAudio: ActiveAudio? = null
     private var currentRunId: Int? = null
     private var connectionJob: Job? = null
+    /** The device_id the integration returned at registration (spec 02). */
+    private var deviceId: String? = null
+    /** Registration and command collection of the current connection. */
+    private var sessionJob: Job? = null
 
     /** Starts the connection loop: connect, authenticate, reconnect with backoff. */
     fun start() {
@@ -69,6 +88,7 @@ class HaClient(
      * Final: a stopped client cannot be started again. */
     fun stop() {
         connectionJob?.cancel()
+        sessionJob?.cancel()
         transportFactory.close()
         scope.launch {
             // Retire the runs first (currency cleared under the mutex), then
@@ -112,33 +132,62 @@ class HaClient(
     ): Flow<PipelineEvent> = channelFlow {
         awaitConnected()
         val messages = Channel<ServerMessage>(Channel.UNLIMITED)
-        val id = beginRun(messages, null)
-        updateStateIfCurrent(id) { it.copy(status = AssistStatus.PROCESSING, transcript = text, error = null) }
+        val runDeviceId = deviceId ?: currentDeviceId()
+        var id: Int? = null
         var completed = false
         try {
-            sendCommand(HaFrame.Text(runMessage(id, text, conversationId, pipelineId, deviceId)))
-            var conversation = conversationId
-            for (message in messages) {
-                when (retiredAction(id, message, conversation, this::send)) {
-                    RunCurrency.STOP -> break
-                    RunCurrency.DISCARD -> continue
-                    RunCurrency.CURRENT -> Unit
-                }
-                val progress = handleRunMessage(id, message, conversation, this::send)
-                conversation = progress.conversationId
-                if (progress.finished) {
-                    completed = true
-                    break
-                }
+            // beginRun sends the run's first message itself, under the same
+            // lock that allocates its id, so no session message can take a
+            // higher id into the wire first (spec 01: ids strictly increase).
+            val runId = beginRun(messages, null) {
+                runMessage(it, text, conversationId, pipelineId, runDeviceId)
             }
+            id = runId
+            updateStateIfCurrent(runId) { it.copy(status = AssistStatus.PROCESSING, transcript = text, error = null) }
+            completed = collectTypedMessages(runId, messages, conversationId, this::send)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             send(PipelineEvent.ConnectionLost)
-            updateStateIfCurrent(id) { it.copy(status = AssistStatus.ERROR, error = HaError.Unreachable) }
+            val runId = id
+            if (runId != null) {
+                updateStateIfCurrent(runId) { it.copy(status = AssistStatus.ERROR, error = HaError.Unreachable) }
+            }
         } finally {
-            finishRun(id, messages, completed)
+            val runId = id
+            if (runId != null) {
+                finishRun(runId, messages, completed)
+            } else {
+                // beginRun failed before the run existed; there is nothing
+                // to clean up but the channel.
+                messages.close()
+            }
         }
+    }
+
+    /**
+     * Collects one typed run's server messages. Returns true when the run
+     * finished normally (run-end or an error from HA), false when it was
+     * retired, cancelled or lost.
+     */
+    private suspend fun ProducerScope<PipelineEvent>.collectTypedMessages(
+        runId: Int,
+        messages: Channel<ServerMessage>,
+        conversationId: String?,
+        sendEvent: suspend (PipelineEvent) -> Unit,
+    ): Boolean {
+        var conversation = conversationId
+        for (message in messages) {
+            when (retiredAction(runId, message, conversation, sendEvent)) {
+                RunCurrency.STOP -> return false
+                RunCurrency.DISCARD -> continue
+                RunCurrency.CURRENT -> Unit
+            }
+            val progress = handleRunMessage(runId, message, conversation, sendEvent)
+            conversation = progress.conversationId
+            if (progress.finished) return true
+        }
+        return false
     }
 
     /**
@@ -160,29 +209,43 @@ class HaClient(
     ): Flow<PipelineEvent> = channelFlow {
         awaitConnected()
         val messages = Channel<ServerMessage>(Channel.UNLIMITED)
-        // Starting a run retires any active run, which stops a playing reply
-        // (spec 01: starting to talk stops playback).
-        val id = beginRun(messages, ActiveAudio(audioInput, audioOutput))
+        val runDeviceId = deviceId ?: currentDeviceId()
         // Completed with the handler id once HA is ready to receive audio.
         val sttReady = CompletableDeferred<Int>()
         var audioJob: Job? = null
-        updateStateIfCurrent(id) {
-            it.copy(status = AssistStatus.LISTENING, transcript = null, replyText = null, error = null)
-        }
+        var id: Int? = null
         var completed = false
         try {
-            sendCommand(HaFrame.Text(voiceRunMessage(id, SAMPLE_RATE, conversationId, pipelineId, deviceId)))
-            audioJob = launchAudioJob(sttReady, audioInput, id, this::send)
-            completed = collectVoiceMessages(id, messages, sttReady, audioOutput, conversationId, this::send)
+            // Starting a run retires any active run, which stops a playing
+            // reply (spec 01: starting to talk stops playback). beginRun
+            // sends the run's first message under the same lock that
+            // allocates its id (spec 01: ids strictly increase on the wire).
+            val runId = beginRun(messages, ActiveAudio(audioInput, audioOutput)) {
+                voiceRunMessage(it, SAMPLE_RATE, conversationId, pipelineId, runDeviceId)
+            }
+            id = runId
+            updateStateIfCurrent(runId) {
+                it.copy(status = AssistStatus.LISTENING, transcript = null, replyText = null, error = null)
+            }
+            audioJob = launchAudioJob(sttReady, audioInput, runId, this::send)
+            completed = collectVoiceMessages(runId, messages, sttReady, audioOutput, conversationId, this::send)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             send(PipelineEvent.ConnectionLost)
-            updateStateIfCurrent(id) { it.copy(status = AssistStatus.ERROR, error = HaError.Unreachable) }
+            val runId = id
+            if (runId != null) {
+                updateStateIfCurrent(runId) { it.copy(status = AssistStatus.ERROR, error = HaError.Unreachable) }
+            }
         } finally {
             audioJob?.cancel()
             audioInput.stop()
-            finishRun(id, messages, completed)
+            val runId = id
+            if (runId != null) {
+                finishRun(runId, messages, completed)
+            } else {
+                messages.close()
+            }
         }
     }
 
@@ -345,44 +408,92 @@ class HaClient(
      * Registers a run as the current one, retiring every previous run: their
      * message loops stop at the currency check, their audio endpoints stop,
      * and HA is asked to unsubscribe them. One run at a time (spec 01).
-     * Returns the new run's command id. The retirement unsubscribes get their
-     * command ids before this run's id is allocated: they are sent first, and
-     * HA requires message ids to increase on the wire (id_reuse, spec 01).
+     * Returns the new run's command id.
+     *
+     * The whole step — retiring the old runs, sending their unsubscribes,
+     * allocating the new id and sending the run's first message — happens
+     * under one mutex hold, so message ids reach the wire in allocation
+     * order and HA never rejects a message with id_reuse (spec 01).
+     * [firstMessage] builds the run's first message from its fresh id.
      */
-    private suspend fun beginRun(messages: Channel<ServerMessage>, audio: ActiveAudio?): Int {
-        val plan = mutex.withLock {
-            val retired = activeRuns.toList()
-            val previous = activeAudio
-            val unsubscribeIds = retired.map { ++lastCommandId }
-            val id = ++lastCommandId
-            activeRuns.clear()
-            activeRuns.add(id)
-            currentRunId = id
-            pending[id] = messages
-            activeAudio = audio
-            RunPlan(retired, previous, unsubscribeIds, id)
+    private suspend fun beginRun(
+        messages: Channel<ServerMessage>,
+        audio: ActiveAudio?,
+        firstMessage: (Int) -> String,
+    ): Int {
+        var previous: ActiveAudio? = null
+        try {
+            return mutex.withLock {
+                previous = activeAudio
+                val retired = activeRuns.toList()
+                activeRuns.clear()
+                activeAudio = audio
+                sendRetirementUnsubscribes(retired)
+                // Check the transport before registering the run, so a dead
+                // connection cannot leave a registration no caller knows.
+                val open = transport ?: throw HaException(HaError.Unreachable)
+                val newId = ++lastCommandId
+                activeRuns.add(newId)
+                currentRunId = newId
+                pending[newId] = messages
+                sendFirstMessage(open, newId, firstMessage)
+                newId
+            }
+        } finally {
+            stopRetiredAudio(previous, audio)
         }
-        plan.previous?.let { old ->
-            // Stop only endpoints the new run does not share; a caller that
-            // reuses one instance across runs must not have its new recording
-            // stopped by the retirement.
+    }
+
+    /**
+     * Sends the retirement unsubscribes, each with its own freshly allocated
+     * id, so they precede the new run's id on the wire (spec 01). Called
+     * with the mutex held.
+     */
+    private suspend fun sendRetirementUnsubscribes(retired: List<Int>) {
+        for (oldId in retired) {
+            val unsubscribeId = ++lastCommandId
+            try {
+                transport?.send(HaFrame.Text(unsubscribeMessage(unsubscribeId, oldId)))
+            } catch (_: Exception) {
+                // Socket already dead; the connection loop handles the rest.
+            }
+            pending.remove(oldId)?.close()
+        }
+    }
+
+    /**
+     * Sends the run's first message. On failure the registration is rolled
+     * back, so no cleanup waits on an id the caller never learned. Called
+     * with the mutex held.
+     */
+    private suspend fun sendFirstMessage(
+        open: HaTransport,
+        newId: Int,
+        firstMessage: (Int) -> String,
+    ) {
+        try {
+            open.send(HaFrame.Text(firstMessage(newId)))
+        } catch (e: Exception) {
+            // The run never reached HA: roll its registration back.
+            pending.remove(newId)
+            activeRuns.remove(newId)
+            if (currentRunId == newId) currentRunId = null
+            if (activeRuns.isEmpty()) activeAudio = null
+            throw e
+        }
+    }
+
+    /**
+     * Stops the retired run's endpoints. Called outside the lock: platform
+     * calls may be slow. A caller that reuses one instance across runs must
+     * not have its new recording stopped by the retirement.
+     */
+    private suspend fun stopRetiredAudio(previous: ActiveAudio?, audio: ActiveAudio?) {
+        previous?.let { old ->
             if (old.input !== audio?.input) old.input.stop()
             if (old.output !== audio?.output) old.output.stop()
         }
-        for ((oldId, commandId) in plan.retired.zip(plan.unsubscribeIds)) {
-            unsubscribe(commandId, oldId)
-            mutex.withLock { pending[oldId] }?.close()
-        }
-        return plan.id
     }
-
-    /** The outcome of [beginRun]'s atomic retire-and-register step. */
-    private data class RunPlan(
-        val retired: List<Int>,
-        val previous: ActiveAudio?,
-        val unsubscribeIds: List<Int>,
-        val id: Int,
-    )
 
     /**
      * Cleans up a finished run. When the run ended without HA confirming it
@@ -413,14 +524,10 @@ class HaClient(
     /** Best-effort unsubscribe of a run; HA stops the run on unsubscribe_events. */
     private suspend fun unsubscribe(runId: Int) {
         // unsubscribe_events needs its own fresh command id; the run id goes
-        // in the "subscription" field.
-        unsubscribe(mutex.withLock { ++lastCommandId }, runId)
-    }
-
-    /** Sends unsubscribe_events with a command id the caller already allocated. */
-    private suspend fun unsubscribe(commandId: Int, runId: Int) {
+        // in the "subscription" field. The id is allocated and sent under one
+        // mutex hold, so it cannot reach the wire after a higher id (spec 01).
         try {
-            sendCommand(HaFrame.Text(unsubscribeMessage(commandId, runId)))
+            sendNumbered(null) { unsubscribeMessage(it, runId) }
         } catch (_: Exception) {
             // Socket already dead; the connection loop handles the rest.
         }
@@ -474,6 +581,8 @@ class HaClient(
                     connectSignal = CompletableDeferred()
                 }
             }
+            // The registration and command collection belong to this connection.
+            sessionJob?.cancel()
             try {
                 session?.close()
             } catch (_: Exception) {
@@ -507,6 +616,10 @@ class HaClient(
                         connected = true
                         connectSignal.complete(Unit)
                     }
+                    // Register with the companion integration and collect its
+                    // commands (spec 02). This runs in its own coroutine so a
+                    // slow or absent integration never delays the voice loop.
+                    if (clientInfo != null) startSession()
                 }
                 is ServerMessage.AuthInvalid ->
                     throw HaException(HaError.LoginExpired(message.message))
@@ -527,6 +640,196 @@ class HaClient(
         // a closed receiver must not throw into the connection loop.
         channel.trySend(message)
     }
+
+    /** Starts registration and command collection for the current connection (spec 02). */
+    private fun startSession() {
+        sessionJob?.cancel()
+        sessionJob = scope.launch {
+            try {
+                registerAndCollectCommands()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Registration failed (integration absent, timeout, dead
+                // socket): the voice loop keeps working without device
+                // features (spec 02).
+            }
+        }
+    }
+
+    /**
+     * Registers this client with the companion integration, then executes
+     * the commands it pushes on the subscription (spec 02). Runs once per
+     * connection; a reconnect registers again. While the connection stays up
+     * it registers again every [reRegisterInterval]: an integration reload
+     * drops the sessions while the client's socket stays open, and only a
+     * fresh register restores command delivery (spec 02). A failed register
+     * or subscribe is retried at the next interval instead of ending the
+     * session, so an integration installed or re-enabled while the socket
+     * stays open starts working without a reconnect.
+     */
+    private suspend fun registerAndCollectCommands() {
+        val info = clientInfo ?: return
+        val capabilities = deviceController?.capabilities() ?: emptySet()
+        // Duplicate command ids are remembered until their command expires
+        // (spec 02) across re-registrations on this connection: a replay on
+        // a new subscription inside the expiry window is still dropped.
+        val seen = mutableMapOf<String, Instant>()
+        while (currentCoroutineContext().isActive) {
+            val newDeviceId = registerWithRetry(info, capabilities)
+            if (newDeviceId != null) {
+                mutex.withLock { deviceId = newDeviceId }
+                // Subscribe, with the same retry: HA records the subscription
+                // before it answers, so a lost acknowledgement must not end
+                // command collection. Every attempt shares one channel, so a
+                // command HA pushes to any recorded subscription id arrives.
+                val commandChannel = Channel<ServerMessage>(Channel.UNLIMITED)
+                val attemptIds = mutableListOf<Int>()
+                try {
+                    if (subscribeWithRetry(commandChannel, attemptIds)) {
+                        // Collect until the connection drops (collectCommands
+                        // returns) or the re-register interval elapses
+                        // (timeout: loop and register again).
+                        val dropped = withTimeoutOrNull(reRegisterInterval) {
+                            collectCommands(commandChannel, seen)
+                        }
+                        if (dropped != null) return
+                        continue
+                    }
+                } finally {
+                    mutex.withLock { attemptIds.forEach { pending.remove(it) } }
+                    commandChannel.close()
+                }
+            }
+            // Registration or subscription failed — the integration is not
+            // installed, is reloading, or its acknowledgements were lost.
+            // Wait for the next interval and try again: the integration may
+            // be installed or re-enabled while this socket stays open, and
+            // only a fresh register restores command delivery (spec 02). The
+            // voice loop is unaffected either way, and a dead connection
+            // cancels this coroutine.
+            delay(reRegisterInterval)
+        }
+    }
+
+    /**
+     * Registers with the integration, retrying with a fresh message id when
+     * the acknowledgement times out: HA records the registration before it
+     * answers, so giving up would leave the connection without command
+     * delivery (spec 02). Returns the device_id, or null when registration
+     * failed definitively, the connection dropped, or the attempts ran out.
+     */
+    private suspend fun registerWithRetry(info: ClientInfo, capabilities: Set<Capability>): String? {
+        val registered = awaitSessionAnswer { registerMessage(it, info, capabilities) } ?: return null
+        if (!registered.success) return null
+        return registered.result?.get("device_id").str()
+    }
+
+    /**
+     * Subscribes to commands, retrying with a fresh message id when the
+     * acknowledgement is lost or late. Every attempt shares [commandChannel],
+     * so a command HA pushes to any recorded subscription id still arrives; a
+     * command event that arrives before the acknowledgement is dropped and
+     * answered by HA's own timeout, never by a false success. Returns true
+     * when subscribed.
+     */
+    private suspend fun subscribeWithRetry(
+        commandChannel: Channel<ServerMessage>,
+        attemptIds: MutableList<Int>,
+    ): Boolean {
+        repeat(MAX_SESSION_ATTEMPTS) {
+            attemptIds.add(sendNumbered(commandChannel) { subscribeCommandsMessage(it) })
+            when (val answer = withTimeoutOrNull(SESSION_TIMEOUT) { commandChannel.receive() }) {
+                is ServerMessage.Result -> return answer.success
+                is ServerMessage.ConnectionLost -> return false
+                else -> Unit // acknowledgement lost or late, or a command event first: retry
+            }
+        }
+        return false
+    }
+
+    /**
+     * Sends one session command and waits for its result, retrying up to
+     * [MAX_SESSION_ATTEMPTS] times with a fresh message id when the answer
+     * times out: HA may have accepted the command whose acknowledgement was
+     * lost. A definitive answer — a result or a lost connection — ends the
+     * wait. Returns the result, or null when the connection dropped or the
+     * attempts are exhausted.
+     */
+    private suspend fun awaitSessionAnswer(build: (Int) -> String): ServerMessage.Result? {
+        repeat(MAX_SESSION_ATTEMPTS) {
+            val channel = Channel<ServerMessage>(Channel.UNLIMITED)
+            val id = sendNumbered(channel, build)
+            val answer = try {
+                withTimeoutOrNull(SESSION_TIMEOUT) { channel.receive() }
+            } finally {
+                mutex.withLock { pending.remove(id) }
+                channel.close()
+            }
+            when (answer) {
+                is ServerMessage.Result -> return answer
+                is ServerMessage.ConnectionLost -> return null
+                else -> Unit // acknowledgement lost or late: retry with a fresh id
+            }
+        }
+        return null
+    }
+
+    /**
+     * Executes the commands HA pushes on the subscription (spec 02). Expired
+     * and duplicate command ids are dropped before they reach the controller.
+     * [seen] is owned by the caller so duplicate ids stay remembered across
+     * re-registrations on the same connection.
+     */
+    private suspend fun collectCommands(
+        commandChannel: Channel<ServerMessage>,
+        seen: MutableMap<String, Instant>,
+    ) {
+        val controller = deviceController
+        for (message in commandChannel) {
+            when (message) {
+                is ServerMessage.ConnectionLost -> break
+                is ServerMessage.Event -> {
+                    val now = clock.now()
+                    val command = parseCommandEvent(message.event, now) ?: continue
+                    seen.entries.removeAll { (_, expiresAt) -> expiresAt <= now }
+                    if (command.id in seen) continue
+                    seen[command.id] = command.expiresAt
+                    val result = try {
+                        controller?.execute(command) ?: CommandResult.Unsupported
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        CommandResult.Failed(e.message ?: "Command execution failed")
+                    }
+                    // Fire and forget: HA answers this command with a result
+                    // message whose id has no pending channel, so dispatch
+                    // drops it.
+                    sendNumbered(null) { commandResultMessage(it, command.id, result) }
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    /**
+     * Sends one numbered message. The id allocation, the pending registration
+     * and the wire send happen under one mutex hold, so ids reach HA in
+     * allocation order and HA never answers id_reuse (spec 01). A null channel
+     * means fire-and-forget. Returns the allocated id.
+     */
+    private suspend fun sendNumbered(channel: Channel<ServerMessage>?, build: (Int) -> String): Int {
+        mutex.withLock {
+            val id = ++lastCommandId
+            if (channel != null) pending[id] = channel
+            val open = transport ?: throw HaException(HaError.Unreachable)
+            open.send(HaFrame.Text(build(id)))
+            return id
+        }
+    }
+
+    /** The device_id from registration, added to runs that pass no explicit id (spec 01, 02). */
+    private suspend fun currentDeviceId(): String? = mutex.withLock { deviceId }
 
     private suspend fun onDisconnect(error: HaError) {
         // Retire the runs first: their loops stop at the currency check, so a
@@ -567,6 +870,7 @@ class HaClient(
         }
     }
 
+    /** Sends an unnumbered frame (audio binary); numbered messages go through [sendNumbered]. */
     private suspend fun sendCommand(frame: HaFrame) {
         val open = mutex.withLock { transport } ?: throw HaException(HaError.Unreachable)
         open.send(frame)
