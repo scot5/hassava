@@ -42,6 +42,17 @@ Gradle needs `JAVA_HOME` pointed at a **full JDK** (one that includes `jlink`): 
 
 Dependency versions are locked and artifacts are checksum-verified: each module has a committed `gradle.lockfile`, and `gradle/verification-metadata.xml` pins dependency checksums. After changing a version in `gradle/libs.versions.toml` or adding a dependency, regenerate both with `./gradlew --write-locks --write-verification-metadata sha256` and commit the updated files in the same change.
 
+### Deploy to a device
+
+To put the Android app on a device for testing, use the deploy script from the repo root. Do not run `adb install` or `installDebug` by hand. Ask the user first (see [Results from real devices](#results-from-real-devices)).
+
+- Git Bash: `./deploy.sh <target>`
+- PowerShell or cmd: `.\deploy.bat <target>`
+
+The script builds the debug APK of `apps/android/` and installs it over the existing app. It does not launch the app or run lint and tests. Run it without a target to list the known ones.
+
+Targets are `name` and `serial` entries in `deploy-devices.yaml`, which is gitignored: never commit it or copy a serial into an issue, PR or commit. If the file is missing, the script creates it with commented examples and stops. If no device is set up or a target is missing, ask the user which device to add.
+
 ## Architecture rules
 
 These come from the specs. Breaking one is a bug.

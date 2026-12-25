@@ -9,3 +9,6 @@
 build/
 local.properties
 .env
+
+# Device serials for deploy.sh, kept local
+deploy-devices.yaml
