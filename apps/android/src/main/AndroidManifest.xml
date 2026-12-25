@@ -2,6 +2,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Normal permission, granted at install time: the volume command sets
+         the music stream volume (spec 02). -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 
     <!-- Cleartext is permitted at the platform level because a local HA
          is reached over ws:// (spec 01). HaConfig refuses ws:// to

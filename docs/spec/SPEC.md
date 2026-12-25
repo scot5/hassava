@@ -119,6 +119,6 @@ Finish each one before starting the next.
 ## Open questions
 
 - License
-- Minimum HA version: the LLM tools API changes often, so pin one and test against it
+- Minimum HA version: milestone 3 is verified against HA 2026.12.3 (the owner's instance); older versions are untested. The LLM tools API changes often, so pin one and test against it when the tools milestone starts
 - Is elevated access on Android acceptable? See `02-device-control.md`
 - Which Linux desktops to support first (GNOME, KDE, Wayland or X11)

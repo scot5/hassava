@@ -1,7 +1,10 @@
 package hassava.app
 
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import hassava.core.AssistStatus
+import hassava.core.ClientInfo
 import hassava.core.HaClient
 import hassava.core.HaConfig
 import hassava.core.HaException
@@ -16,6 +19,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 /** Screens of the bare app. */
 enum class Screen { SETTINGS, TALK }
@@ -50,6 +54,7 @@ class AppViewModel(
     private var client: HaClient? = null
     private var stateJob: Job? = null
     private var conversationId: String? = null
+    private var cachedClientInfo: ClientInfo? = null
 
     /**
      * The microphone of the run currently accepted from the hold gesture, or
@@ -167,10 +172,16 @@ class AppViewModel(
         stateJob?.cancel()
     }
 
-    private fun startClient(config: HaConfig) {
+    private suspend fun startClient(config: HaConfig) {
         client?.stop()
         stateJob?.cancel()
-        val c = HaClient(config, transportFactory(), scope)
+        val c = HaClient(
+            config,
+            transportFactory(),
+            scope,
+            clientInfo = clientInfo(),
+            deviceController = AndroidDeviceController(context),
+        )
         client = c
         conversationId = null
         stateJob = scope.launch {
@@ -188,8 +199,39 @@ class AppViewModel(
         c.start()
     }
 
+    /**
+     * The identity this phone registers with the companion integration
+     * (spec 02). The client id is generated once and kept in the secure
+     * storage, so HA sees the same device across reinstalls of the connection.
+     */
+    private suspend fun clientInfo(): ClientInfo {
+        cachedClientInfo?.let { return it }
+        val id = store.get(KEY_CLIENT_ID)
+            ?: UUID.randomUUID().toString().also { store.put(KEY_CLIENT_ID, it) }
+        val version = try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                context.packageManager.getPackageInfo(
+                    context.packageName,
+                    PackageManager.PackageInfoFlags.of(0),
+                ).versionName
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo(context.packageName, 0).versionName
+            }
+        } catch (e: Exception) {
+            null
+        } ?: "unknown"
+        return ClientInfo(
+            clientId = id,
+            name = Build.MODEL,
+            platform = "android",
+            appVersion = version,
+        ).also { cachedClientInfo = it }
+    }
+
     private companion object {
         const val KEY_URL = "ha_url"
         const val KEY_TOKEN = "ha_token"
+        const val KEY_CLIENT_ID = "client_id"
     }
 }

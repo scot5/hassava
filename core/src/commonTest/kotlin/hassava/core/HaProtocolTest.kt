@@ -2,12 +2,15 @@ package hassava.core
 
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
+import kotlin.time.Instant
 
 class HaProtocolTest {
 
@@ -134,5 +137,84 @@ class HaProtocolTest {
     fun unknownInputIsUnknown() {
         assertEquals(ServerMessage.Unknown, parseServerMessage("not json"))
         assertEquals(ServerMessage.Unknown, parseServerMessage("""{"type":"something-else"}"""))
+    }
+
+    @Test
+    fun parsesResultPayload() {
+        val message = parseServerMessage(
+            """{"id":9,"type":"result","success":true,"result":{"device_id":"dev-1"}}""",
+        ) as ServerMessage.Result
+        assertEquals("dev-1", message.result?.get("device_id")?.jsonPrimitive?.contentOrNull)
+    }
+
+    @Test
+    fun buildsRegisterMessage() {
+        val json = Json.parseToJsonElement(
+            registerMessage(5, ClientInfo("cid-1", "Test phone", "android", "0.3"), setOf(Capability.VOLUME)),
+        ).jsonObject
+        assertEquals(5, json["id"]?.jsonPrimitive?.intOrNull)
+        assertEquals("hassava/register", json["type"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("cid-1", json["client_id"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("Test phone", json["name"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("android", json["platform"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("0.3", json["app_version"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("volume", json["capabilities"]?.jsonArray?.get(0)?.jsonPrimitive?.contentOrNull)
+    }
+
+    @Test
+    fun buildsSubscribeAndCommandResultMessages() {
+        val subscribe = Json.parseToJsonElement(subscribeCommandsMessage(6)).jsonObject
+        assertEquals(6, subscribe["id"]?.jsonPrimitive?.intOrNull)
+        assertEquals("hassava/subscribe_commands", subscribe["type"]?.jsonPrimitive?.contentOrNull)
+
+        fun resultMessage(result: CommandResult) =
+            Json.parseToJsonElement(commandResultMessage(7, "cmd-1", result)).jsonObject
+
+        val success = resultMessage(CommandResult.Success)
+        assertEquals("hassava/command_result", success["type"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("cmd-1", success["command_id"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("success", success["result"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("needs_user_action", resultMessage(CommandResult.NeedsUserAction)["result"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("unsupported", resultMessage(CommandResult.Unsupported)["result"]?.jsonPrimitive?.contentOrNull)
+        val failed = resultMessage(CommandResult.Failed("stream busy"))
+        assertEquals("failed", failed["result"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("stream busy", failed["error"]?.jsonPrimitive?.contentOrNull)
+    }
+
+    @Test
+    fun parsesCommandEvent() {
+        val now = Instant.parse("2026-12-25T12:00:00Z")
+        val event = Json.parseToJsonElement(
+            """{"type":"command","command":{"id":"cmd-1","command":"volume.set","arguments":{"volume":0.3},"expires_at":"2026-12-25T12:05:00Z"}}""",
+        ).jsonObject
+        val command = parseCommandEvent(event, now)
+        assertEquals("cmd-1", command?.id)
+        assertEquals("volume.set", command?.name)
+        assertEquals(0.3, command?.arguments?.get("volume")?.jsonPrimitive?.doubleOrNull)
+        assertEquals(Instant.parse("2026-12-25T12:05:00Z"), command?.expiresAt)
+        // The integration sends Python isoformat() output, which carries
+        // microseconds; the parser must accept that or every command drops.
+        val fractional = Json.parseToJsonElement(
+            """{"type":"command","command":{"id":"cmd-2","command":"volume.set","arguments":{},"expires_at":"2026-12-25T12:05:00.123456Z"}}""",
+        ).jsonObject
+        assertEquals("cmd-2", parseCommandEvent(fractional, now)?.id)
+    }
+
+    @Test
+    fun dropsExpiredMalformedAndForeignCommandEvents() {
+        val now = Instant.parse("2026-12-25T12:00:00Z")
+        fun event(text: String) = Json.parseToJsonElement(text).jsonObject
+        // Expired: a command never fires late (spec 02).
+        assertNull(parseCommandEvent(event("""{"type":"command","command":{"id":"c1","command":"volume.set","arguments":{},"expires_at":"2026-12-25T11:59:00Z"}}"""), now))
+        // Missing expiry.
+        assertNull(parseCommandEvent(event("""{"type":"command","command":{"id":"c2","command":"volume.set","arguments":{}}}"""), now))
+        // Unparseable expiry.
+        assertNull(parseCommandEvent(event("""{"type":"command","command":{"id":"c3","command":"volume.set","arguments":{},"expires_at":"soon"}}"""), now))
+        // Missing id.
+        assertNull(parseCommandEvent(event("""{"type":"command","command":{"command":"volume.set","arguments":{},"expires_at":"2026-12-25T12:05:00Z"}}"""), now))
+        // Another event type.
+        assertNull(parseCommandEvent(event("""{"type":"something-else"}"""), now))
+        // Command payload is not an object.
+        assertNull(parseCommandEvent(event("""{"type":"command","command":"volume.set"}"""), now))
     }
 }
