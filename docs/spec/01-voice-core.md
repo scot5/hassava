@@ -71,7 +71,7 @@ interface DeviceController { /* see 02-device-control.md */ }
 - [ ] Cancelling stops both recording and playback
 - [x] Protocol code has unit tests against a fake WebSocket server
 
-Results, 2026-12-25: a typed reply, follow-up context, `:quit` and recovery after a Home Assistant restart were reported working against the owner's own Home Assistant (HA version not recorded). The unit-test criterion was verified in the same session: 23 tests pass with `./gradlew :core:jvmTest` against a fake WebSocket.
+Results, 2026-12-25: a typed reply, follow-up context, `:quit`, recovery after a Home Assistant restart, and a Dutch typed command were reported working against the owner's own Home Assistant (HA version not recorded). The Dutch result was typed text, so the spoken English/Dutch criterion stays open until the voice loop exists. The unit-test criterion was verified in the same session: 23 tests pass with `./gradlew :core:jvmTest` against a fake WebSocket.
 
 ## Later: raise to talk (Wear OS)
 
