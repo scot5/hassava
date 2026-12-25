@@ -57,6 +57,8 @@ interface SecureStore { /* get, put, delete */ }
 interface DeviceController { /* see 02-device-control.md */ }
 ```
 
+`AudioOutput.stop()` latches: after it has been called, `play()` must not start playback — the stop check and the player registration are one atomic step in the implementation, so a stop that runs first refuses the playback and a stop that runs after always reaches the player. Callers use a fresh output per run. This is what makes "a queued reply cannot start playback after Cancel returns" hold even when the run loop passed its currency check just before the cancel.
+
 Implemented for Android in `apps/android` (milestone 2): `AndroidAudioInput` (AudioRecord, 16 kHz mono PCM chunks), `AndroidAudioOutput` (MediaPlayer), `AndroidSecureStore` (EncryptedSharedPreferences). `DeviceController` arrives with the device-control milestone.
 
 ## Errors the user must be able to tell apart

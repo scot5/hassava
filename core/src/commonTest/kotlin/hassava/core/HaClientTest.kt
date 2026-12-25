@@ -670,6 +670,75 @@ class HaClientTest {
         assertTrue(client.state.value.error is HaError.Unreachable)
     }
 
+    @Test
+    fun cancelDuringPlaybackStartupPlaysNothing() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        val output = FakeAudioOutput()
+        // Pause the run loop at playback startup, after its currency check.
+        val entered = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        output.beforePlay = {
+            entered.complete(Unit)
+            gate.await()
+        }
+        val job = launch { client.runVoice(FakeAudioInput(), output).collect {} }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id = lastRunCommand(transport)["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends("""{"id":$id,"type":"result","success":true,"result":null}""")
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-1","runner_data":{"stt_binary_handler_id":3}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-start","data":{},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"tts-end","data":{"tts_output":{"url":"/api/tts_proxy/a.mp3"}},"timestamp":"t"}}""",
+        )
+        entered.await()
+        // Cancel retires the run and stops the audio while the loop is
+        // between its currency check and the playback start.
+        client.cancelActiveRun()
+        awaitUntil { output.stopCount > 0 }
+        gate.complete(Unit)
+        job.join()
+        // The latched stop refuses the playback that was already on its way.
+        assertTrue(output.played.isEmpty())
+    }
+
+    @Test
+    fun stopDuringPlaybackStartupPlaysNothing() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        val output = FakeAudioOutput()
+        val entered = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        output.beforePlay = {
+            entered.complete(Unit)
+            gate.await()
+        }
+        val job = launch { client.runVoice(FakeAudioInput(), output).collect {} }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id = lastRunCommand(transport)["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends("""{"id":$id,"type":"result","success":true,"result":null}""")
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-1","runner_data":{"stt_binary_handler_id":3}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-start","data":{},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"tts-end","data":{"tts_output":{"url":"/api/tts_proxy/a.mp3"}},"timestamp":"t"}}""",
+        )
+        entered.await()
+        // stop() retires the runs before stopping the audio.
+        client.stop()
+        awaitUntil { output.stopCount > 0 }
+        gate.complete(Unit)
+        job.join()
+        assertTrue(output.played.isEmpty())
+    }
+
     private suspend fun TestScope.connectClient(factory: FakeTransportFactory): Pair<HaClient, FakeTransport> {
         val client = HaClient(
             HaConfig("http://ha.local:8123", "TOKEN"),

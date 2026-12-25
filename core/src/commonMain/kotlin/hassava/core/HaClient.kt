@@ -71,8 +71,11 @@ class HaClient(
         connectionJob?.cancel()
         transportFactory.close()
         scope.launch {
-            stopActiveAudio()
-            val channels = mutex.withLock {
+            // Retire the runs first (currency cleared under the mutex), then
+            // stop the audio: a run loop only resumes after this point and
+            // discards its events, and the output's latched stop() refuses
+            // any playback already on its way (spec 01).
+            val (channels, audio) = mutex.withLock {
                 if (!connectSignal.isCompleted) {
                     connectSignal.completeExceptionally(CancellationException("HaClient stopped"))
                 }
@@ -80,8 +83,12 @@ class HaClient(
                 val open = pending.values.toList()
                 pending.clear()
                 activeRuns.clear()
-                open
+                val a = activeAudio
+                activeAudio = null
+                open to a
             }
+            audio?.input?.stop()
+            audio?.output?.stop()
             // Close the run channels so collectors finish instead of waiting
             // forever on a connection that is gone.
             for (channel in channels) {
@@ -557,13 +564,6 @@ class HaClient(
         }
     }
 
-    /** Stops the audio endpoints of the active voice run, if any. */
-    private suspend fun stopActiveAudio() {
-        val audio = mutex.withLock { activeAudio }
-        audio?.input?.stop()
-        audio?.output?.stop()
-    }
-
     /**
      * Fails a voice run from the audio coroutine (for example a missing
      * microphone permission): surfaces the error and ends the run loop.
@@ -607,6 +607,10 @@ class HaClient(
             updateStateIfCurrent(runId) { it.copy(status = AssistStatus.ERROR, error = failure) }
             return
         }
+        // The run may have been retired while this event was handled: a
+        // retired run emits nothing more, and the output's latched stop()
+        // refuses any playback already on its way (spec 01).
+        if (mutex.withLock { currentRunId != runId }) return
         sendEvent(PipelineEvent.TtsAudioReady(url, parsed.mimeType))
         updateStateIfCurrent(runId) { it.copy(status = AssistStatus.SPEAKING) }
         try {

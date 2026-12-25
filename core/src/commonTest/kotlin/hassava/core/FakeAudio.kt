@@ -42,14 +42,26 @@ internal class FakeAudioOutput : AudioOutput {
     val played = mutableListOf<String>()
     var stopCount = 0
     private var release = CompletableDeferred<Unit>()
+    private var stopped = false
+
+    /**
+     * Optional hook at [play] entry, before the latched-stop check; tests use
+     * it to interleave a retirement (cancel, stop, disconnect) with playback
+     * startup.
+     */
+    var beforePlay: (suspend () -> Unit)? = null
 
     override suspend fun play(url: String) {
+        beforePlay?.invoke()
+        // Latched stop (spec 01): a retired run's queued reply never plays.
+        if (stopped) return
         played.add(url)
         release.await()
     }
 
     override fun stop() {
         stopCount++
+        stopped = true
         release.complete(Unit)
     }
 
