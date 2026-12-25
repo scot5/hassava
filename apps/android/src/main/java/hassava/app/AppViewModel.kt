@@ -3,6 +3,8 @@ package hassava.app
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import hassava.core.AssistStatus
 import hassava.core.ClientInfo
 import hassava.core.HaClient
@@ -12,7 +14,6 @@ import hassava.core.HaTransportFactory
 import hassava.core.OkHttpHaTransportFactory
 import hassava.core.PipelineEvent
 import hassava.core.SecureStore
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -21,39 +22,41 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.UUID
 
-/** Screens of the bare app. */
+/** Screens of the app. */
 enum class Screen { SETTINGS, TALK }
 
-/** UI state of the bare voice-loop app (milestone 2). */
+/** UI state of the chat app (spec 06). */
 data class UiState(
     val screen: Screen = Screen.SETTINGS,
     val url: String = "",
     val token: String = "",
     val settingsError: String? = null,
     val status: AssistStatus = AssistStatus.DISCONNECTED,
-    val transcript: String? = null,
-    val replyText: String? = null,
+    val thread: List<ThreadItem> = emptyList(),
     val error: String? = null,
     val warning: String? = null,
 )
 
 /**
  * Wires the core [HaClient] to the platform audio and secure storage and
- * exposes UI state. Follow-up questions keep the conversation id of the
- * previous run.
+ * exposes UI state. Survives rotation as a [ViewModel]; the thread, the
+ * connection and the conversation all persist across configuration changes.
+ * Process death clears the thread — session-only means session-only (spec 06).
  */
 class AppViewModel(
     private val context: Context,
-    private val scope: CoroutineScope,
     private val store: SecureStore = AndroidSecureStore(context),
     private val transportFactory: () -> HaTransportFactory = { OkHttpHaTransportFactory() },
-) {
+) : ViewModel() {
+
     private val _uiState = MutableStateFlow(UiState())
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
 
+    /** The session-only chat thread (spec 06). */
+    private val chatThread = ChatThread()
+
     private var client: HaClient? = null
     private var stateJob: Job? = null
-    private var conversationId: String? = null
     private var cachedClientInfo: ClientInfo? = null
 
     /**
@@ -65,7 +68,7 @@ class AppViewModel(
     private var currentInput: AndroidAudioInput? = null
 
     init {
-        scope.launch {
+        viewModelScope.launch {
             val url = store.get(KEY_URL)
             val token = store.get(KEY_TOKEN)
             _uiState.update { it.copy(url = url ?: "", token = token ?: "") }
@@ -81,6 +84,12 @@ class AppViewModel(
                 }
             }
         }
+        // Mirror the thread into the UI state.
+        viewModelScope.launch {
+            chatThread.items.collect { items ->
+                _uiState.update { it.copy(thread = items) }
+            }
+        }
     }
 
     fun showSettings() {
@@ -92,7 +101,7 @@ class AppViewModel(
     }
 
     fun saveSettings(url: String, token: String) {
-        scope.launch {
+        viewModelScope.launch {
             val config = try {
                 HaConfig(url, token)
             } catch (e: IllegalArgumentException) {
@@ -139,19 +148,15 @@ class AppViewModel(
         if (currentInput != null && _uiState.value.status != AssistStatus.SPEAKING) return false
         val input = AndroidAudioInput(context)
         currentInput = input
-        scope.launch {
+        viewModelScope.launch {
             try {
-                c.runVoice(input, AndroidAudioOutput(), conversationId).collect { event ->
-                    when (event) {
-                        is PipelineEvent.RunStarted -> conversationId = event.conversationId
-                        is PipelineEvent.ReplyReceived -> conversationId = event.conversationId
-                        else -> Unit
-                    }
+                c.runVoice(input, AndroidAudioOutput(), chatThread.conversationId).collect { event ->
+                    handleRunEvent(event)
                 }
             } catch (e: HaException) {
                 // Expected connection failures (for example login expired);
                 // the core state already carries the error.
-                _uiState.update { it.copy(error = e.error.toString()) }
+                chatThread.appendError(e.error.toString())
             } finally {
                 if (currentInput === input) currentInput = null
             }
@@ -163,13 +168,70 @@ class AppViewModel(
         currentInput?.stop()
     }
 
+    /**
+     * Typed input (spec 06): sends a text message through the Assist pipeline
+     * (start_stage "intent", spec 01). Admission follows the same rules as
+     * hold-to-talk: refused while listening or processing, interrupts playback
+     * while speaking. The message appears in the thread immediately; the reply
+     * is appended when it arrives.
+     */
+    fun sendTyped(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        val c = client ?: return
+        when (_uiState.value.status) {
+            AssistStatus.DISCONNECTED,
+            AssistStatus.LISTENING,
+            AssistStatus.PROCESSING,
+            -> return
+            else -> Unit
+        }
+        if (currentInput != null && _uiState.value.status != AssistStatus.SPEAKING) return
+        chatThread.appendUserMessage(trimmed, typed = true)
+        viewModelScope.launch {
+            try {
+                c.runTyped(trimmed, chatThread.conversationId).collect { event ->
+                    handleRunEvent(event)
+                }
+            } catch (e: HaException) {
+                chatThread.appendError(e.error.toString())
+            }
+        }
+    }
+
+    /** Clears the thread and resets the conversation id (spec 06 clear action). */
+    fun clearThread() {
+        chatThread.clear()
+    }
+
     fun cancel() {
         client?.cancelActiveRun()
     }
 
-    fun close() {
+    override fun onCleared() {
         client?.stop()
         stateJob?.cancel()
+        super.onCleared()
+    }
+
+    /**
+     * Appends a pipeline event to the chat thread (spec 06): the user's
+     * spoken transcript, the assistant's reply, and errors. Typed messages
+     * are appended by [sendTyped] directly; [IntentStarted] is not double-
+     * counted because typed runs append on send.
+     */
+    private fun handleRunEvent(event: PipelineEvent) {
+        when (event) {
+            is PipelineEvent.RunStarted -> chatThread.setConversationId(event.conversationId)
+            is PipelineEvent.TranscriptReceived ->
+                chatThread.appendUserMessage(event.text, typed = false)
+            is PipelineEvent.ReplyReceived ->
+                chatThread.appendReply(event.text, event.conversationId)
+            is PipelineEvent.Failed -> chatThread.appendError(event.message)
+            is PipelineEvent.ConnectionLost ->
+                chatThread.appendError("Connection to Home Assistant lost")
+            else -> Unit
+        }
     }
 
     private suspend fun startClient(config: HaConfig) {
@@ -178,19 +240,17 @@ class AppViewModel(
         val c = HaClient(
             config,
             transportFactory(),
-            scope,
+            viewModelScope,
             clientInfo = clientInfo(),
             deviceController = AndroidDeviceController(context),
         )
         client = c
-        conversationId = null
-        stateJob = scope.launch {
+        chatThread.clear()
+        stateJob = viewModelScope.launch {
             c.state.collect { state ->
                 _uiState.update {
                     it.copy(
                         status = state.status,
-                        transcript = state.transcript,
-                        replyText = state.replyText,
                         error = state.error?.toString(),
                     )
                 }

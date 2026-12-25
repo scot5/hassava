@@ -11,11 +11,14 @@ import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material3.Button
@@ -29,7 +32,10 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
@@ -103,33 +109,106 @@ private fun TalkScreen(state: UiState, viewModel: AppViewModel) {
     val busy = state.status == AssistStatus.LISTENING ||
         state.status == AssistStatus.PROCESSING ||
         state.status == AssistStatus.SPEAKING
+    var typedText by remember { mutableStateOf("") }
 
     Scaffold { padding ->
-        Column(
-            modifier = Modifier.padding(padding).padding(24.dp).fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            Text("hassava", style = MaterialTheme.typography.headlineSmall)
-            Text("Status: ${state.status.name}")
-            state.warning?.let { Text(it) }
-            state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            state.transcript?.let { Text("You: $it") }
-            state.replyText?.let { Text("HA: $it") }
-            Spacer(Modifier.weight(1f))
-            // Cancel sits above the hold button: the button is anchored to the
-            // bottom of the screen, so adding or removing Cancel here never
+        Column(modifier = Modifier.padding(padding).fillMaxSize()) {
+            // Top bar: title, clear and settings actions.
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("hassava", style = MaterialTheme.typography.headlineSmall)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = viewModel::clearThread) {
+                        Text("Clear")
+                    }
+                    TextButton(onClick = viewModel::showSettings) {
+                        Text("Settings")
+                    }
+                }
+            }
+            state.warning?.let {
+                Text(it, modifier = Modifier.padding(horizontal = 16.dp))
+            }
+
+            // The chat thread: one continuous session-only list (spec 06).
+            // Cards (milestone 5, spec 03) render as thread items here later.
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(state.thread) { item -> ThreadItemBubble(item) }
+            }
+
+            // Transient run status line (spec 06): Listening, Processing, Speaking.
+            if (busy) {
+                val statusText = when (state.status) {
+                    AssistStatus.LISTENING -> "Listening…"
+                    AssistStatus.PROCESSING -> "Processing…"
+                    AssistStatus.SPEAKING -> "Speaking…"
+                    else -> state.status.name
+                }
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                )
+            }
+            state.error?.let {
+                Text(
+                    it,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+            }
+
+            // Cancel sits above the input bar: the hold button is anchored to
+            // the bottom of the screen, so adding or removing Cancel here never
             // moves it out from under the user's finger mid-gesture.
             if (busy) {
                 Button(
                     onClick = viewModel::cancel,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
                 ) {
                     Text("Cancel")
                 }
             }
-            // The hold button stays mounted while a run is active: swapping it
-            // for another composable mid-gesture would cancel the pointer
-            // input and release the microphone immediately.
+
+            // Input bar (spec 06): text field with send action, then the
+            // hold-to-talk button anchored at the very bottom. Both stay
+            // mounted while a run is active so the hold button does not move
+            // mid-gesture (the milestone 2 lesson).
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = typedText,
+                    onValueChange = { typedText = it },
+                    modifier = Modifier.weight(1f),
+                    placeholder = { Text("Type a message…") },
+                    singleLine = true,
+                )
+                Button(
+                    onClick = {
+                        viewModel.sendTyped(typedText)
+                        typedText = ""
+                    },
+                    enabled = typedText.isNotBlank() && !busy,
+                ) {
+                    Text("Send")
+                }
+            }
             HoldToTalkButton(
                 label = when (state.status) {
                     AssistStatus.LISTENING -> "Listening…"
@@ -153,11 +232,67 @@ private fun TalkScreen(state: UiState, viewModel: AppViewModel) {
                     }
                 },
                 onRelease = viewModel::stopTalking,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
             )
-            TextButton(onClick = viewModel::showSettings) {
-                Text("Settings")
+        }
+    }
+}
+
+/** One chat bubble in the thread (spec 06). Cards join this in milestone 5. */
+@Composable
+private fun ThreadItemBubble(item: ThreadItem) {
+    when (item) {
+        is ThreadItem.UserMessage -> Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(280.dp)
+                    .background(
+                        MaterialTheme.colorScheme.primaryContainer,
+                        RoundedCornerShape(16.dp),
+                    )
+                    .padding(12.dp),
+            ) {
+                Text(
+                    text = item.text,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
             }
         }
+        is ThreadItem.AssistantReply -> Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.Start,
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(280.dp)
+                    .background(
+                        MaterialTheme.colorScheme.surfaceVariant,
+                        RoundedCornerShape(16.dp),
+                    )
+                    .padding(12.dp),
+            ) {
+                Text(
+                    text = item.text,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        is ThreadItem.ErrorMessage -> Text(
+            text = item.text,
+            color = MaterialTheme.colorScheme.error,
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    MaterialTheme.colorScheme.errorContainer,
+                    RoundedCornerShape(8.dp),
+                )
+                .padding(12.dp),
+        )
     }
 }
 
@@ -165,11 +300,16 @@ private fun TalkScreen(state: UiState, viewModel: AppViewModel) {
  * The callbacks are read through [rememberUpdatedState] so an ongoing gesture
  * always uses the latest lambdas without restarting the pointer input. */
 @Composable
-private fun HoldToTalkButton(label: String, onPress: () -> Boolean, onRelease: () -> Unit) {
+private fun HoldToTalkButton(
+    label: String,
+    onPress: () -> Boolean,
+    onRelease: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val pressState by rememberUpdatedState(onPress)
     val releaseState by rememberUpdatedState(onRelease)
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .height(80.dp)
             .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(16.dp))
