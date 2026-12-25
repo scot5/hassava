@@ -49,10 +49,10 @@ Result: **Yes**, **Partly** (say how) or **No**. A crash or refusal is a useful 
 
 | # | Question | How | Result |
 | --- | --- | --- | --- |
-| B1 | Does the service receive screen-on events in the background? | Raise the watch 20 times, count events | **Not by itself.** A low-power chip draws the raised watch face while the CPU sleeps, so neither `ACTION_SCREEN_ON` nor a `DisplayListener` saw any of 10 counted raises. The wake-up tilt sensor (type 26) registers without a permission, but the chip holds its events back while it controls the display: again 0 of 10. **Our own detection from the wake-up accelerometer works:** with it on, the microphone opened on 10 of 10 raises (9 from the accelerometer, 1 from the tilt sensor, which gets through while the CPU is awake). It opened once without the screen lighting up. Battery cost not measured yet |
+| B1 | Does the service receive screen-on events in the background? | Raise the watch 20 times, count events | **Not by itself.** A low-power chip draws the raised watch face while the CPU sleeps, so neither `ACTION_SCREEN_ON` nor a `DisplayListener` saw any of 10 counted raises. The wake-up tilt sensor (type 26) registers without a permission, but the chip holds its events back while it controls the display: again 0 of 10. **Our own detection from the wake-up accelerometer works:** with it on, the microphone opened on 10 of 10 raises (9 from the accelerometer, 1 from the tilt sensor, which gets through while the CPU is awake). It opened once without the screen lighting up. But it costs too much battery, see E3. **With the watch setting Tilt to wake turned off, the tilt sensor works:** 10 of 10 raises with the screen off, no false triggers, and it also reports the wrist going down. The app then has to light the screen itself, which worked on 5 of 5 raises, 0.11 to 0.17 s after the signal; it went dark again when the wrist dropped |
 | B2 | Does that still work with the always-on display enabled? | Repeat B1 | |
 | B3 | Can a raise be told apart from a touch or notification? | Trigger each 10 times, compare the log | |
-| B4 | How long from screen-on to first audio? | Log timestamps, 20 runs | **Good so far, 10 runs.** With accelerometer detection, first audio came 0 to 0.33 s before the app saw the display turn on, and 0.13 to 0.17 s after detection |
+| B4 | How long from screen-on to first audio? | Log timestamps, 20 runs | **Good so far, 10 runs.** With accelerometer detection, first audio came 0 to 0.33 s before the app saw the display turn on, and 0.13 to 0.17 s after detection. With the tilt sensor, about 0.2 s from the raise signal to first audio |
 | B5 | Does on-device speech detection work here? | 20 raises speaking, 20 silent, some with others talking | |
 | B6 | Can off-wrist, charging and bedtime mode be detected? | Switch each one, check the log | |
 
@@ -89,7 +89,7 @@ Run last, one full day each, with similar use. Note start and end percentage and
 | --- | --- | --- |
 | E1 | Probe app not running (baseline) | |
 | E2 | Service idle, microphone closed | |
-| E3 | Raise to talk active, normal wear | |
+| E3 | Raise to talk active, normal wear | **Accelerometer detection: about 5.5% an hour** (56% to 44% in 2 h 12 min), against about 2% an hour earlier the same day. The CPU never slept. Too expensive |
 | E4 | Same as E3, with an open WebSocket | |
 
 One day is a rough indication. Repeat any result that decides a feature.

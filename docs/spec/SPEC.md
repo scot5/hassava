@@ -15,6 +15,7 @@ A voice assistant client for Home Assistant (HA). HA stays the brain: it runs sp
 | `02-device-control.md` | Capabilities per platform, remote commands, safety |
 | `03-cards.md` | Card format, rendering, casting |
 | `04-satellite-display.md` | ESP microphone paired with a Nest Hub |
+| `05-one-off-automations.md` | One-off automations created by voice (designed, after milestone 4) |
 
 ## Architecture
 
@@ -44,6 +45,7 @@ A voice assistant client for Home Assistant (HA). HA stays the brain: it runs sp
 - **Project name: hassava.** Modules and packages use it, for example `core/` with package `hassava.core`. The license is still open.
 - **AGP 9 module structure.** AGP 9 no longer allows the Kotlin Multiplatform plugin next to `com.android.application` or `com.android.library`, so each app entry point is a plain Android module (for example `apps/android/`) and shared code stays in `core/` behind AGP's Android-KMP library plugin. Compose UI inside an entry module uses the Jetpack Compose artifacts; the shared Compose Multiplatform `ui/` module arrives with the desktop milestone.
 - **Minimum SDK 26** (Android 8) for the phone app; raise it deliberately, together in `core/` and the app.
+- **Linux desktops: GNOME and KDE.** Decided 2026-12-25 while planning milestone 4: both are supported first. Sleep and shutdown go through systemd-logind, which works on either desktop.
 
 ### Suggested repository layout
 
@@ -78,6 +80,7 @@ docs/spec/        these specs
 - [ ] V "This device" resolves to the client that heard the command
 - [ ] V Control another client by name ("put my PC to sleep")
 - [ ] V PC: shut down, restart, sleep, lock, volume, delayed sleep or shutdown
+- [ ] V One-off automations by voice — designed in `05-one-off-automations.md`, deliberately scheduled after milestone 4
 - [ ] V Android: volume, flashlight, open app, settings panels
 - [ ] L Android: direct Bluetooth and Wi-Fi switching (needs elevated access)
 
@@ -105,7 +108,7 @@ Finish each one before starting the next.
 1. **Text loop.** The core connects to HA, sends typed text and prints the reply. Command-line test client.
 2. **Voice loop.** Bare Android app: hold a button, speak, hear the answer.
 3. **Integration.** The Android app appears as an HA device, and a volume command from HA works.
-4. **PC client.** Sleep and shutdown on Windows and Linux, triggered by voice from the phone.
+4. **PC client.** Sleep, shutdown and restart on Windows and Linux (GNOME and KDE), delayed power actions with a cancellable countdown, custom local scripts called by name, and push-to-talk on the PC itself — triggered by voice from the phone or the PC. See `02-device-control.md` § PC notes. The one-off automations of `05-one-off-automations.md` are designed but deliberately not part of this milestone. The milestone itself is deferred to a later date (owner decision 2026-12-25); Android improvements come first.
 5. **First cards.** Scrollable weather forecast on phone and PC, then the light slider and the shutdown card.
 6. **Watch app.** Push-to-talk first, then raise to talk if phase 0 showed it is feasible.
 7. **ESP microphone and Nest Hub.** See `04-satellite-display.md`. Its tests T1 to T6 need no code of ours, so run them before milestone 5 fixes the card layouts.
@@ -119,6 +122,5 @@ Finish each one before starting the next.
 ## Open questions
 
 - License
-- Minimum HA version: milestone 3 is verified against HA 2026.12.3 (the owner's instance); older versions are untested. The LLM tools API changes often, so pin one and test against it when the tools milestone starts
+- Minimum HA version: milestone 3 is verified against HA 2026.12.3 (the owner's instance); older versions are untested. The LLM tools API changes often, so pin one and test against it in milestone 4, which adds the first LLM tool (`control_client`)
 - Is elevated access on Android acceptable? See `02-device-control.md`
-- Which Linux desktops to support first (GNOME, KDE, Wayland or X11)
