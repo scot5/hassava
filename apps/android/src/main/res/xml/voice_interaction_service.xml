@@ -1,11 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Device assistant description (issue #33, spec 06 § Assistant sheet).
+     The component attributes take the fully qualified class name, not the
+     flattened pkg/class form: the system passes the string verbatim to
+     new ComponentName(package, className) when binding the session service
+     (VoiceInteractionManagerServiceImpl), so a flattened name with a slash
+     never resolves and the assistant gesture shows nothing.
      sessionService and recognitionService are required by the platform.
      recognitionService does nothing from Android 12 on; on Android 11 and
      earlier it must be a real RecognitionService, which hassava does not
      provide, so the assistant sheet targets Android 12+. -->
 <voice-interaction-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:sessionService="hassava.app/hassava.app.HassavaSessionService"
-    android:recognitionService="hassava.app/hassava.app.HassavaSessionService"
-    android:settingsActivity="hassava.app/hassava.app.MainActivity"
+    android:sessionService="hassava.app.HassavaSessionService"
+    android:recognitionService="hassava.app.HassavaSessionService"
+    android:settingsActivity="hassava.app.MainActivity"
     android:supportsAssist="true" />
