@@ -6,7 +6,7 @@ Guidance for agents working in this repository. Read this first, then the spec f
 
 A voice assistant client for Home Assistant (HA) on phone, tablet, PC and watch. HA stays the brain: it runs speech-to-text, the language model and text-to-speech. Each client is a voice endpoint and also a device that HA can control. [docs/spec/SPEC.md](docs/spec/SPEC.md) holds the architecture, the decisions, the capability list and the milestones. The specs are the source of truth.
 
-Work follows the milestones in SPEC.md, in order. The project starts at milestone 0, the watch feasibility tests. The only code so far is the probe app in `probe-watch/`, which is gitignored and exists only on the user's PC. The results in `docs/spec/00-watch-feasibility.md` show how far milestone 0 is.
+Work follows the milestones in SPEC.md, in order. The project starts at milestone 0, the watch feasibility tests. The code so far is the throwaway probe app in `probe-watch/` (gitignored, local only) and the milestone 1 modules `core/` (shared Kotlin Multiplatform library) and `cli/` (command-line test client). The results in `docs/spec/00-watch-feasibility.md` show how far milestone 0 is.
 
 ## Read the spec before you change code
 
@@ -31,6 +31,8 @@ Run the checks of every module you touched before you call a task done.
 | Module | Run in | Checks |
 | --- | --- | --- |
 | `probe-watch/` (local only) | `probe-watch/` | `./gradlew assembleDebug lintDebug` |
+| `core/` | repo root | `./gradlew :core:jvmTest` |
+| `cli/` | repo root | `./gradlew :cli:build` |
 
 When you add a module, add its build, lint and test commands to this table in the same change.
 
