@@ -42,7 +42,11 @@ class HassavaVolumeNumber(NumberEntity):
         self._client_id = client_id
         self._attr_unique_id = f"{client_id}_volume"
         self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, client_id)})
-        self._attr_available = True
+        # A client that registered and disconnected before the platform was
+        # set up gets its entity in the catch-up: it must start unavailable,
+        # not available (spec 02: entities follow the client's connection).
+        session = hub.sessions.get(client_id)
+        self._attr_available = session.online if session is not None else False
         self._attr_native_value: float | None = None
 
     @property

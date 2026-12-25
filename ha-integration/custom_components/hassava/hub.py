@@ -61,6 +61,8 @@ class ClientSession:
     capabilities: set[str]
     subscription_id: int | None = None
     online: bool = True
+    # The HA user that registered this session (spec 02).
+    user_id: str | None = None
     pending: dict[str, asyncio.Future] = field(default_factory=dict)
 
 
@@ -119,6 +121,7 @@ class HassavaHub:
         platform: str,
         app_version: str,
         capabilities: list[str],
+        user_id: str | None = None,
     ) -> str:
         """Create or update the HA device and the session; return device_id.
 
@@ -126,7 +129,24 @@ class HassavaHub:
         session. The disconnect callback is installed at register time and
         compares identity, so a stale callback from the old connection
         cannot mark the new session offline.
+
+        The session belongs to the HA user that registered it (spec 02): a
+        registration from a different user is rejected while the existing
+        session is online, so a known client_id cannot be hijacked. A
+        reconnect from the same user keeps working, and an offline session
+        can be taken over by any user.
         """
+        old = self.sessions.get(client_id)
+        if (
+            old is not None
+            and old.online
+            and old.user_id is not None
+            and user_id is not None
+            and old.user_id != user_id
+        ):
+            raise HomeAssistantError(
+                f"Client {client_id} is registered to another user"
+            )
         registry = dr.async_get(self.hass)
         device = registry.async_get_or_create(
             config_entry_id=self.entry.entry_id,
@@ -136,7 +156,6 @@ class HassavaHub:
             model=platform,
             sw_version=app_version,
         )
-        old = self.sessions.get(client_id)
         if old is not None and old.connection is not connection:
             old.online = False
         session = ClientSession(
@@ -147,6 +166,7 @@ class HassavaHub:
             platform=platform,
             app_version=app_version,
             capabilities=set(capabilities),
+            user_id=user_id,
         )
         self.sessions[client_id] = session
         # Disconnect detection starts at register time, keyed by the

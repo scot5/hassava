@@ -246,11 +246,13 @@ from homeassistant.helpers.device_registry import DeviceRegistry  # noqa: E402
 class FakeConnection:
     """Stand-in for websocket_api.ActiveConnection."""
 
-    def __init__(self):
+    def __init__(self, user_id="user-1"):
         self.subscriptions = {}
         self.results = []  # (msg_id, result)
         self.events = []  # (msg_id, event)
         self.errors = []  # (msg_id, code, message)
+        # websocket_api.ActiveConnection.user is the authenticated User.
+        self.user = SimpleNamespace(id=user_id) if user_id is not None else None
 
     def send_result(self, msg_id, result=None):
         self.results.append((msg_id, result))
@@ -324,10 +326,11 @@ def hub(hass, entry):
 
 
 def register_client(hass, connection, client_id="client-1", name="Phone",
-                    capabilities=("volume",), msg_id=1):
+                    capabilities=("volume",), msg_id=1, user_id="user-1"):
     """Send a hassava/register message through the registered WS handler."""
     from custom_components.hassava.const import COMMAND_REGISTER
 
+    connection.user = SimpleNamespace(id=user_id) if user_id is not None else None
     handler = hass.ws_commands[COMMAND_REGISTER]["handler"]
     handler(
         hass,

@@ -16,6 +16,7 @@ except ImportError:  # older HA versions
 from homeassistant.components import websocket_api
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 
 from .const import (
@@ -73,15 +74,22 @@ def _handle_register(hass: HomeAssistant, connection, msg: dict) -> None:
     if hub is None:
         connection.send_error(msg["id"], "not_loaded", "hassava is not set up")
         return
-    device_id = hub.register_client(
-        connection,
-        msg["id"],
-        msg["client_id"],
-        msg["name"],
-        msg["platform"],
-        msg["app_version"],
-        msg["capabilities"],
-    )
+    # The session belongs to the HA user behind this connection (spec 02).
+    user = getattr(connection, "user", None)
+    try:
+        device_id = hub.register_client(
+            connection,
+            msg["id"],
+            msg["client_id"],
+            msg["name"],
+            msg["platform"],
+            msg["app_version"],
+            msg["capabilities"],
+            user_id=user.id if user is not None else None,
+        )
+    except HomeAssistantError as error:
+        connection.send_error(msg["id"], "unauthorized", str(error))
+        return
     connection.send_result(msg["id"], {"device_id": device_id})
 
 
