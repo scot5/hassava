@@ -75,6 +75,7 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context) {
                     AssistantSheet(
                         viewModel = viewModel,
                         onOpenMainApp = { openMainApp() },
+                        onDismiss = { finish() },
                     )
                 }
             }

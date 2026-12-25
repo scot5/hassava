@@ -98,6 +98,11 @@ improvements come first (SPEC.md). Area: `app`.
   button. No settings, clear or typed input. The window stays transparent
   and only the sheet area is touchable (`onComputeInsets`), so the current
   app stays visible and usable above the sheet.
+- **Dismissing.** Touches above the sheet pass through to the current app,
+  so the sheet carries its own dismiss affordance: the handle at the top is
+  draggable — dragging the sheet down past a threshold (120 dp) dismisses
+  the session, below it the sheet springs back. The sheet cannot be dragged
+  up over the current app.
 - **Own session thread.** The sheet hosts its own session-only thread
   (`AssistantViewModel` with its own `ChatThread` and `RunHost`), separate
   from the main app's thread, with its own HA `conversation_id` (owner
