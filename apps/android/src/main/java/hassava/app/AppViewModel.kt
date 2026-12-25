@@ -120,8 +120,18 @@ class AppViewModel(
      */
     fun startTalking(): Boolean {
         val c = client ?: return false
-        if (currentInput != null) return false
-        if (_uiState.value.status == AssistStatus.DISCONNECTED) return false
+        when (_uiState.value.status) {
+            // Actively recording or processing, or not connected: refuse.
+            AssistStatus.DISCONNECTED,
+            AssistStatus.LISTENING,
+            AssistStatus.PROCESSING,
+            -> return false
+            else -> Unit
+        }
+        // Guard the status-lag window: a press whose run has not shown up in
+        // the state yet must not start a second collector — unless the state
+        // says SPEAKING, where a press interrupts the reply (spec 01).
+        if (currentInput != null && _uiState.value.status != AssistStatus.SPEAKING) return false
         val input = AndroidAudioInput(context)
         currentInput = input
         scope.launch {

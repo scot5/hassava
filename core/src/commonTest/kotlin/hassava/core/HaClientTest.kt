@@ -594,6 +594,44 @@ class HaClientTest {
         }
     }
 
+    @Test
+    fun disconnectDiscardsQueuedPlayback() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        val input = FakeAudioInput()
+        val output = FakeAudioOutput()
+        val events = mutableListOf<PipelineEvent>()
+        val job = launch { client.runVoice(input, output).toList(events) }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id = lastRunCommand(transport)["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends("""{"id":$id,"type":"result","success":true,"result":null}""")
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-1","runner_data":{"stt_binary_handler_id":3}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-start","data":{},"timestamp":"t"}}""",
+        )
+        awaitUntil { input.startCount == 1 }
+        input.stop()
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"tts-end","data":{"tts_output":{"url":"/api/tts_proxy/a.mp3"}},"timestamp":"t"}}""",
+        )
+        awaitUntil { output.played.size == 1 }
+        // A second tts-end queues behind the suspended playback, then the
+        // connection drops.
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"tts-end","data":{"tts_output":{"url":"/api/tts_proxy/b.mp3"}},"timestamp":"t"}}""",
+        )
+        runCurrent()
+        transport.close()
+        job.join()
+        // The queued tts-end must not start playback on the dead connection,
+        // and the collector still learns the connection dropped.
+        assertEquals(1, output.played.size)
+        assertTrue(events.contains(PipelineEvent.ConnectionLost))
+        assertTrue(client.state.value.error is HaError.Unreachable)
+    }
+
     private suspend fun TestScope.connectClient(factory: FakeTransportFactory): Pair<HaClient, FakeTransport> {
         val client = HaClient(
             HaConfig("http://ha.local:8123", "TOKEN"),

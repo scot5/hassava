@@ -99,15 +99,22 @@ class HaClient(
         val id = mutex.withLock { ++lastCommandId }
         val messages = Channel<ServerMessage>(Channel.UNLIMITED)
         beginRun(id, messages, null)
-        updateState { it.copy(status = AssistStatus.PROCESSING, transcript = text, error = null) }
+        updateStateIfCurrent(id) { it.copy(status = AssistStatus.PROCESSING, transcript = text, error = null) }
         var completed = false
         try {
             sendCommand(HaFrame.Text(runMessage(id, text, conversationId, pipelineId, deviceId)))
             var conversation = conversationId
             for (message in messages) {
-                // A newer run or a cancel retire this one: stop processing,
-                // so late events cannot touch the shared state.
-                if (mutex.withLock { currentRunId != id }) break
+                if (mutex.withLock { currentRunId != id }) {
+                    // Retired (newer run, cancel, disconnect): discard its
+                    // events, but still deliver the connection-loss notice so
+                    // the collector learns the connection dropped.
+                    if (message is ServerMessage.ConnectionLost) {
+                        handleRunMessage(id, message, conversation, this::send)
+                        break
+                    }
+                    continue
+                }
                 val progress = handleRunMessage(id, message, conversation, this::send)
                 conversation = progress.conversationId
                 if (progress.finished) {
@@ -226,9 +233,16 @@ class HaClient(
         val gate = SttGate()
         var conversation = conversationId
         for (message in messages) {
-            // A newer run or a cancel retire this one: stop processing, so a
-            // queued tts-end cannot start playback after the cancel returned.
-            if (mutex.withLock { currentRunId != runId }) return false
+            if (mutex.withLock { currentRunId != runId }) {
+                // Retired (newer run, cancel, disconnect): discard its events
+                // so a queued tts-end cannot start playback, but still deliver
+                // the connection-loss notice.
+                if (message is ServerMessage.ConnectionLost) {
+                    handleRunMessage(runId, message, conversation, sendEvent)
+                    return false
+                }
+                continue
+            }
             if (message is ServerMessage.Event) {
                 // Playback happens here, not in handleRunMessage, because it
                 // needs the platform AudioOutput.
@@ -268,7 +282,7 @@ class HaClient(
                 unsubscribe(id)
                 mutex.withLock { pending[id] }?.close()
             }
-            updateState {
+            updateStateLocked {
                 if (it.status == AssistStatus.PROCESSING ||
                     it.status == AssistStatus.LISTENING ||
                     it.status == AssistStatus.SPEAKING
@@ -342,10 +356,14 @@ class HaClient(
         }
     }
 
-    /** Updates the shared state only while [id] is the current run. */
+    /** Updates the shared state only while [id] is the current run. The check
+     * and the write happen under one mutex hold, so a replacement run cannot
+     * interleave between them. */
     private suspend fun updateStateIfCurrent(id: Int, transform: (AssistState) -> AssistState) {
-        if (mutex.withLock { currentRunId == id }) {
-            updateState(transform)
+        mutex.withLock {
+            if (currentRunId == id) {
+                _state.value = transform(_state.value)
+            }
         }
     }
 
@@ -401,7 +419,7 @@ class HaClient(
             onDisconnect(e.error)
             return false
         }
-        updateState { it.copy(status = AssistStatus.ERROR, error = e.error) }
+        updateStateLocked { it.copy(status = AssistStatus.ERROR, error = e.error) }
         mutex.withLock { connectSignal.completeExceptionally(e) }
         return true
     }
@@ -414,7 +432,7 @@ class HaClient(
                 is ServerMessage.AuthRequired ->
                     session.send(HaFrame.Text(authMessage(config.token)))
                 is ServerMessage.AuthOk -> {
-                    updateState { it.copy(status = AssistStatus.IDLE, error = null) }
+                    updateStateLocked { it.copy(status = AssistStatus.IDLE, error = null) }
                     mutex.withLock {
                         connected = true
                         connectSignal.complete(Unit)
@@ -441,22 +459,30 @@ class HaClient(
     }
 
     private suspend fun onDisconnect(error: HaError) {
-        // A run suspended in playback or recording must not hang on a dead
-        // connection; stopping the audio releases it.
-        stopActiveAudio()
-        val channels = mutex.withLock {
+        // Retire the runs first: their loops stop at the currency check, so a
+        // buffered tts-end cannot start playback on a dead connection. The
+        // ConnectionLost message itself is still delivered (the loop checks
+        // let it through) so collectors learn the connection dropped.
+        val (channels, audio) = mutex.withLock {
             val open = pending.values.toList()
+            val a = activeAudio
             pending.clear()
             activeRuns.clear()
-            open
+            activeAudio = null
+            currentRunId = null
+            open to a
         }
+        // A run suspended in playback or recording must not hang on a dead
+        // connection; stopping the audio releases it.
+        audio?.input?.stop()
+        audio?.output?.stop()
         for (channel in channels) {
             // trySend: a channel closed by its run's cleanup after the capture
             // above must not terminate connection handling.
             channel.trySend(ServerMessage.ConnectionLost(error))
             channel.close()
         }
-        updateState { it.copy(status = AssistStatus.ERROR, error = error) }
+        updateStateLocked { it.copy(status = AssistStatus.ERROR, error = error) }
     }
 
     private suspend fun awaitConnected() {
@@ -476,8 +502,12 @@ class HaClient(
         open.send(frame)
     }
 
-    private fun updateState(transform: (AssistState) -> AssistState) {
-        _state.value = transform(_state.value)
+    /** Updates the shared state under the mutex, so connection-level writes
+     * cannot interleave with a run-scoped check-and-write. */
+    private suspend fun updateStateLocked(transform: (AssistState) -> AssistState) {
+        mutex.withLock {
+            _state.value = transform(_state.value)
+        }
     }
 
     /** Stops the audio endpoints of the active voice run, if any. */

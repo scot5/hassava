@@ -46,6 +46,7 @@ Disconnected -> Idle -> Listening -> Processing -> Speaking -> Idle
 - Cancel works from every active state. Cancelling an Assist run sends `unsubscribe_events` (a fresh command id, the run id as `subscription`) and returns to Idle without waiting for HA to acknowledge the cancellation. Decision 2026-12-25: fire-and-forget for now; waiting for the acknowledgment before returning to Idle is tracked as a follow-up issue.
 - Starting to talk while a reply is playing stops playback.
 - One run at a time: starting a run retires any active run — HA is unsubscribed for it, its audio endpoints stop, and its late events no longer touch the shared state. Cancel retires the run the same way, so a queued reply cannot start playback after Cancel returns. A run that ends without HA confirming it (microphone failure, collector gone) is unsubscribed so HA does not wait for audio until its pipeline timeout.
+- A dropped connection retires every active run the same way: audio stops, queued events are discarded, and each run's collector receives `ConnectionLost` so it can surface the failure. Buffered events that arrived before the drop are never played.
 
 ## Platform interfaces
 
