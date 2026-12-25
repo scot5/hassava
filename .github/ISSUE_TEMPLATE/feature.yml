@@ -1,0 +1,63 @@
+# Parsed by .agents/skills/file-issue/scripts/issues.mjs: keep one key per line, and keep the `area`, `found` and `source` fields.
+name: Feature request
+description: A new capability that is not in the spec yet.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Need
+      description: What you want to do, and why the app does not let you today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: How it could work, from the user's side.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: Workarounds, or other designs you considered.
+  - type: textarea
+    id: where
+    attributes:
+      label: Spec impact
+      description: Which spec sections would change or be added.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: The part of the app, with the spec that covers it. Gets the matching `area:` label.
+      options:
+        - 'watch: feasibility tests, probe app, Wear OS app (spec 00)'
+        - 'core: HA connection, audio, conversation, state (spec 01)'
+        - 'control: capabilities, remote commands, safety (spec 02)'
+        - 'integration: companion integration in Home Assistant (spec 02)'
+        - 'cards: card format, templates, rendering (spec 03)'
+        - 'satellite: ESP microphone, Nest Hub, casting (spec 04)'
+        - 'app: phone, tablet and desktop UI (SPEC)'
+        - 'tooling: builds, tests, CI, scripts, skills'
+    validations:
+      required: true
+  - type: dropdown
+    id: found
+    attributes:
+      label: Found during
+      options:
+        - Development
+        - PR review
+        - Testing
+        - Using the app
+        - Testing on a device
+    validations:
+      required: true
+  - type: input
+    id: source
+    attributes:
+      label: Found in
+      description: Link to the PR, review comment or commit where this came up.
+      placeholder: 'https://github.com/<owner>/<repo>/pull/12#discussion_r1'

@@ -1,0 +1,70 @@
+# Parsed by .agents/skills/file-issue/scripts/issues.mjs: keep one key per line, and keep the `area`, `found` and `source` fields.
+name: Check on a device
+description: Behaviour to confirm on real hardware or a real Home Assistant.
+labels: [verify-on-device]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Question
+      description: What to find out, and on which device.
+    validations:
+      required: true
+  - type: textarea
+    id: assumption
+    attributes:
+      label: Current assumption
+      description: What the code or spec assumes today, and where (spec sections or test numbers such as B1, code paths).
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to check
+      description: Steps on the device, and what to record.
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      placeholder: |
+        - [ ] Answer recorded in the spec
+        - [ ] Device model, OS version and date recorded with it
+        - [ ] Code follows the answer
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: The part of the app, with the spec that covers it. Gets the matching `area:` label.
+      options:
+        - 'watch: feasibility tests, probe app, Wear OS app (spec 00)'
+        - 'core: HA connection, audio, conversation, state (spec 01)'
+        - 'control: capabilities, remote commands, safety (spec 02)'
+        - 'integration: companion integration in Home Assistant (spec 02)'
+        - 'cards: card format, templates, rendering (spec 03)'
+        - 'satellite: ESP microphone, Nest Hub, casting (spec 04)'
+        - 'app: phone, tablet and desktop UI (SPEC)'
+        - 'tooling: builds, tests, CI, scripts, skills'
+    validations:
+      required: true
+  - type: dropdown
+    id: found
+    attributes:
+      label: Found during
+      options:
+        - Development
+        - PR review
+        - Testing
+        - Using the app
+        - Testing on a device
+    validations:
+      required: true
+  - type: input
+    id: source
+    attributes:
+      label: Found in
+      description: Link to the PR, review comment or commit where this came up.
+      placeholder: 'https://github.com/<owner>/<repo>/pull/12#discussion_r1'

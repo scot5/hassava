@@ -1,0 +1,120 @@
+# Home Assistant audio-visual assistant: overview
+
+A voice assistant client for Home Assistant (HA). HA stays the brain: it runs speech-to-text, the language model and text-to-speech. Each client is two things at once:
+
+1. **A voice endpoint**: talk to it, hear and see the answer.
+2. **A device in HA**: it can be controlled from any other client.
+
+## Specs
+
+| File | Covers |
+| --- | --- |
+| `SPEC.md` | Architecture, capability list, milestones |
+| `00-watch-feasibility.md` | Phase 0: testing what the watch allows |
+| `01-voice-core.md` | Shared library: connection, audio, conversation |
+| `02-device-control.md` | Capabilities per platform, remote commands, safety |
+| `03-cards.md` | Card format, rendering, casting |
+| `04-satellite-display.md` | ESP microphone paired with a Nest Hub |
+
+## Architecture
+
+```
+ Phone / tablet     Watch       PC (Windows, Linux)
+        \             |             /
+         shared Kotlin core library
+                      |
+            HA WebSocket API (one connection)
+                      |
+ Home Assistant
+   |- Assist pipeline (existing Mistral STT, LLM, TTS)
+   '- companion integration (custom, Python)
+        |- registers each client as an HA device with entities
+        |- gives the LLM extra tools (control a client, show a card)
+        '- sends commands and cards to clients
+
+ ESP microphone (ESPHome) -> HA -> display page cast to Nest Hub
+```
+
+### Decisions
+
+- **Kotlin Multiplatform** for the core; **Compose Multiplatform** for phone, tablet and desktop UI; separate Compose UI for Wear OS.
+- **Existing pipeline is reused.** Clients hold no Mistral keys and contain no model-specific code.
+- **A custom HA integration is required.** Tool calls run inside HA, not in the client, so HA needs a component that forwards them to the right device.
+- **No MQTT.** The integration creates the entities, so a client needs one connection and one login, with no broker.
+
+### Suggested repository layout
+
+```
+core/             shared Kotlin library, no UI
+ui/               shared Compose UI (phone, tablet, desktop)
+apps/android/
+apps/wear/
+apps/desktop/     Windows and Linux
+cards/            web card templates
+ha-integration/   custom_components/<name>/
+specs/
+```
+
+## Capability list
+
+**V** = first version, **L** = later.
+
+### Voice
+- [ ] V Push-to-talk with streamed audio
+- [ ] V Spoken reply and on-screen transcript
+- [ ] V Typed input as an alternative
+- [ ] V Follow-up questions in the same conversation
+- [ ] V Cancel or interrupt a reply
+- [ ] V English and Dutch, through the existing assistant
+- [ ] L Raise to talk on the watch, without a wake word
+- [ ] L Wake word on tablet and PC
+
+### Home and device control
+- [ ] V Everything exposed to Assist in HA (lights and so on)
+- [ ] V "This device" resolves to the client that heard the command
+- [ ] V Control another client by name ("put my PC to sleep")
+- [ ] V PC: shut down, restart, sleep, lock, volume, delayed sleep or shutdown
+- [ ] V Android: volume, flashlight, open app, settings panels
+- [ ] L Android: direct Bluetooth and Wi-Fi switching (needs elevated access)
+
+### Cards
+- [ ] V Weather card with a scrollable multi-day forecast
+- [ ] V Generic text and list card as a fallback
+- [ ] V Follow-up card after a command, such as a brightness slider for a light
+- [ ] V Shutdown card with countdown and cancel
+- [ ] L Live timer, room and media cards
+- [ ] L Event cards from HA automations, such as a doorbell camera
+- [ ] L Full conversation screen and cards on a Nest Hub, see `04-satellite-display.md`
+
+### Platforms
+- [ ] V Android phone and tablet
+- [ ] V Windows and Linux
+- [ ] L Wear OS
+- [ ] L ESP microphone plus Nest Hub
+- [ ] L iOS and Apple Watch
+
+## Milestones
+
+Finish each one before starting the next.
+
+0. **Watch feasibility.** Throwaway probe app on the real watch, see `00-watch-feasibility.md`. The overnight and battery tests can run alongside milestone 1.
+1. **Text loop.** The core connects to HA, sends typed text and prints the reply. Command-line test client.
+2. **Voice loop.** Bare Android app: hold a button, speak, hear the answer.
+3. **Integration.** The Android app appears as an HA device, and a volume command from HA works.
+4. **PC client.** Sleep and shutdown on Windows and Linux, triggered by voice from the phone.
+5. **First cards.** Scrollable weather forecast on phone and PC, then the light slider and the shutdown card.
+6. **Watch app.** Push-to-talk first, then raise to talk if phase 0 showed it is feasible.
+7. **ESP microphone and Nest Hub.** See `04-satellite-display.md`. Its tests T1 to T6 need no code of ours, so run them before milestone 5 fixes the card layouts.
+
+## Not in scope
+
+- Running speech or language models on the client
+- Replacing the HA dashboard
+- Accounts or a hosted service
+
+## Open questions
+
+- Project name and license
+- Minimum HA version: the LLM tools API changes often, so pin one and test against it
+- Is elevated access on Android acceptable? See `02-device-control.md`
+- Which Linux desktops to support first (GNOME, KDE, Wayland or X11)

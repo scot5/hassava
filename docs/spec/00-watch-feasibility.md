@@ -1,0 +1,121 @@
+# Phase 0: what does the watch allow?
+
+Goal: find out on the real watch what works, before designing around it. The result is a filled-in table and a decision per feature, not a finished app.
+
+## Ground rules
+
+- Build one throwaway Wear OS app, the **probe app**. None of its code has to survive.
+- No Home Assistant, Mistral or shared library needed, except in test D2.
+- Test on the real watch. The emulator says nothing useful about battery, microphone or service limits.
+- Test unplugged and disconnected from the debugger where possible; both can hide background limits.
+- Use a current target SDK, so results match the app that will be built later.
+
+## Probe app
+
+- One screen with a button per test and the last result
+- A log file on the watch: time, event, screen state, battery level, result or full error
+- Service start, stop and restart events are always logged
+- Log export to the computer over ADB
+- Recorded audio stays on the watch and can be deleted with one button
+
+## Test device
+
+Fill in first, since results may only hold for this combination.
+
+| Item | Value |
+| --- | --- |
+| Watch model | Pixel Watch 5 |
+| Wear OS and Android version | Android 17 (API 37), security patch 2026-12-05 |
+| Manufacturer skin and version | Google, build CP4A.261205.006 |
+| Always-on display on or off | Off; tilt to wake on |
+| Battery saver settings | |
+
+## Tests
+
+Result: **Yes**, **Partly** (say how) or **No**. A crash or refusal is a useful result; record the exact error.
+
+### A. Microphone and background service
+
+| # | Question | How | Result |
+| --- | --- | --- | --- |
+| A1 | Can the app record while open? | Record 5 seconds, play back | **Yes.** Real sound, first audio after 134 to 310 ms |
+| A2 | Can a microphone foreground service keep recording with the app closed? | Start in app, leave, record 30 seconds | **Yes.** Full 30 s, app closed and screen off almost throughout, not silenced |
+| A3 | Can that service close the microphone and reopen it later from the background? | Reopen after 1, 10 and 60 minutes | |
+| A4 | Does the service survive a night? | Start in the evening, read the log in the morning | |
+| A5 | If stopped, does it come back, and with microphone access? | Force low memory, then check | |
+| A6 | What is possible after a reboot? | Reboot without opening the app | |
+
+### B. Raise to talk
+
+| # | Question | How | Result |
+| --- | --- | --- | --- |
+| B1 | Does the service receive screen-on events in the background? | Raise the watch 20 times, count events | |
+| B2 | Does that still work with the always-on display enabled? | Repeat B1 | |
+| B3 | Can a raise be told apart from a touch or notification? | Trigger each 10 times, compare the log | |
+| B4 | How long from screen-on to first audio? | Log timestamps, 20 runs | |
+| B5 | Does on-device speech detection work here? | 20 raises speaking, 20 silent, some with others talking | |
+| B6 | Can off-wrist, charging and bedtime mode be detected? | Switch each one, check the log | |
+
+### C. Device control
+
+| # | Question | How | Result |
+| --- | --- | --- | --- |
+| C1 | Change volume? | Set to 50% | |
+| C2 | Vibrate from the background? | Trigger from the service | |
+| C3 | Switch Bluetooth directly? | Call it, record the return value | |
+| C4 | Switch Wi-Fi directly? | Same | |
+| C5 | Which settings screens can be opened? | Try Bluetooth, Wi-Fi, display, sound | |
+| C6 | Open another app, from the foreground and from the background? | Try both | |
+| C7 | Does elevated access work (Shizuku or permissions granted over ADB)? | Repeat C3 and C4 with it | |
+
+C3 and C4 are expected to fail without elevated access. Confirm it anyway.
+
+### D. Network and launching
+
+| # | Question | How | Result |
+| --- | --- | --- | --- |
+| D1 | Can the service hold a WebSocket open with the screen off? | Test server, ping each minute for 2 hours; over the phone and over Wi-Fi | |
+| D2 | Can the watch reach Home Assistant directly? | Connect at home and away | |
+| D3 | How fast does a dropped connection return on screen-on? | Log 20 reconnects | |
+| D4 | Can a tile or watch face shortcut start listening in one tap? | Build a minimal tile | |
+| D5 | Can the app be set to a hardware button? | Check the watch settings | |
+| D6 | Can it replace the default assistant? | Check whether the app can be offered as one | |
+
+### E. Battery
+
+Run last, one full day each, with similar use. Note start and end percentage and hours worn.
+
+| # | Setup | Drain |
+| --- | --- | --- |
+| E1 | Probe app not running (baseline) | |
+| E2 | Service idle, microphone closed | |
+| E3 | Raise to talk active, normal wear | |
+| E4 | Same as E3, with an open WebSocket | |
+
+One day is a rough indication. Repeat any result that decides a feature.
+
+## Order
+
+1. A1 to A3 and B1. **If A3 or B1 fails, raise to talk in its current form is off**; go to the fallbacks.
+2. C1 to C7 and D4 to D6, all short tests.
+3. B2 to B6 and D1 to D3.
+4. A4 to A6, overnight.
+5. E1 to E4, only for what still looks feasible.
+
+## Decisions
+
+| Feature | Go if | Otherwise |
+| --- | --- | --- |
+| Raise to talk | A3, A4 and B1 work; audio starts within about 0.5 s; E3 costs an acceptable amount over E1 | Hardware button, tile or watch face shortcut |
+| Permanent connection | D1 holds and E4 is acceptable | Connect on demand; send watch commands through the phone |
+| Bluetooth and Wi-Fi switching | C3, C4 or C7 works | Open the settings screen, or leave it out |
+| Direct connection to HA | D2 works | Relay through the phone app |
+
+Agree on "acceptable" battery cost before running E, for example at most 5 percentage points a day over the baseline.
+
+## Done when
+
+- [ ] Every test has a result or a reason for skipping it
+- [ ] Every row under Decisions has an outcome
+- [ ] `01-voice-core.md` and `02-device-control.md` are updated with the findings
+- [ ] The probe app is archived or deleted, not grown into the real app

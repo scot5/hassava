@@ -1,0 +1,76 @@
+# Parsed by .agents/skills/file-issue/scripts/issues.mjs: keep one key per line, and keep the `area`, `found` and `source` fields.
+name: Gap or follow-up
+description: Behaviour that is missing or incomplete compared with the spec, or work left over from a change.
+labels: [gap]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What is missing
+      description: The behaviour or case that is not handled yet.
+    validations:
+      required: true
+  - type: textarea
+    id: where
+    attributes:
+      label: Where
+      description: Spec sections ("Not yet" items) and code paths involved.
+      placeholder: |
+        - Spec: docs/spec/01-voice-core.md § Connection
+        - Code: core/src/...
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: Why it matters
+      description: What the user cannot do, or what goes wrong, while the gap is open.
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Suggested approach
+      description: How to close it, if known. Note open questions for the user.
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      description: Checks that tell the gap is closed, such as tests and spec updates.
+      placeholder: |
+        - [ ] ...
+        - [ ] Spec updated
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: The part of the app, with the spec that covers it. Gets the matching `area:` label.
+      options:
+        - 'watch: feasibility tests, probe app, Wear OS app (spec 00)'
+        - 'core: HA connection, audio, conversation, state (spec 01)'
+        - 'control: capabilities, remote commands, safety (spec 02)'
+        - 'integration: companion integration in Home Assistant (spec 02)'
+        - 'cards: card format, templates, rendering (spec 03)'
+        - 'satellite: ESP microphone, Nest Hub, casting (spec 04)'
+        - 'app: phone, tablet and desktop UI (SPEC)'
+        - 'tooling: builds, tests, CI, scripts, skills'
+    validations:
+      required: true
+  - type: dropdown
+    id: found
+    attributes:
+      label: Found during
+      options:
+        - Development
+        - PR review
+        - Testing
+        - Using the app
+        - Testing on a device
+    validations:
+      required: true
+  - type: input
+    id: source
+    attributes:
+      label: Found in
+      description: Link to the PR, review comment or commit where this came up.
+      placeholder: 'https://github.com/<owner>/<repo>/pull/12#discussion_r1'

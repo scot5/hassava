@@ -1,0 +1,115 @@
+# Voice core library
+
+Shared Kotlin Multiplatform module. No UI and no direct platform calls. Targets: Android, Wear OS, JVM desktop; iOS and watchOS later.
+
+## Responsibilities
+
+- Connect and authenticate to HA
+- Run Assist pipelines and expose progress as state
+- Register the client with the companion integration
+- Receive commands and cards and hand them to the app
+
+## Connection
+
+- HA WebSocket API over `wss://`. Allow `ws://` only for local addresses, with a warning.
+- Sign in through HA's OAuth flow. A long-lived token is acceptable for early development only.
+- Store tokens in the platform's secure storage, never in plain files or logs.
+- Support a local and a remote URL and pick whichever is reachable.
+- Reconnect automatically with increasing delay, then register again.
+
+## Assist pipeline
+
+Start a run with `assist_pipeline/run`:
+
+| Input | `start_stage` | `end_stage` |
+| --- | --- | --- |
+| Voice | `stt` | `tts` |
+| Typed | `intent` | `intent` |
+
+- Audio: 16 kHz, 16-bit, mono PCM.
+- Wait for `stt-start` before sending audio.
+- Prefix every binary chunk with the `stt_binary_handler_id` byte from `run-start`. Send that byte alone to mark the end of speech.
+- Pass `conversation_id` to continue a conversation.
+- Pass `device_id` (from HA's device registry) so HA knows which client is asking. "This device" depends on it.
+- Let the user pick a pipeline; default to HA's preferred one.
+- Play the audio URL from `tts-end`, resolved against the current HA URL.
+
+## State machine
+
+```
+Disconnected -> Idle -> Listening -> Processing -> Speaking -> Idle
+                          (any active state) -> Error -> Idle
+```
+
+- Expose as a `StateFlow` with transcript, reply text, card and error.
+- Cancel works from every active state.
+- Starting to talk while a reply is playing stops playback.
+
+## Platform interfaces
+
+```kotlin
+interface AudioInput { fun start(): Flow<ByteArray>; fun stop() }
+interface AudioOutput { suspend fun play(url: String); fun stop() }
+interface SecureStore { /* get, put, delete */ }
+interface DeviceController { /* see 02-device-control.md */ }
+```
+
+## Errors the user must be able to tell apart
+
+- HA unreachable
+- Login expired
+- Microphone permission missing
+- No speech detected
+- Pipeline failure (show HA's message)
+
+## Acceptance criteria
+
+- [ ] A typed question returns a reply in the command-line client
+- [ ] A spoken English and a spoken Dutch command both work
+- [ ] A follow-up question keeps its context
+- [ ] The client recovers by itself after HA restarts
+- [ ] Cancelling stops both recording and playback
+- [ ] Protocol code has unit tests against a fake WebSocket server
+
+## Later: raise to talk (Wear OS)
+
+Raise the watch and speak, with no wake word or button.
+
+### Flow
+
+1. The user turns the feature on in the app, which starts a microphone foreground service while the app is visible.
+2. The service waits for the screen to become interactive. **The microphone is closed while waiting.**
+3. On screen-on, open the microphone and run a small on-device speech detector, such as Silero VAD.
+4. No speech within the window (default 2 seconds): close the microphone. Nothing leaves the watch.
+5. Speech detected: vibrate briefly, start an Assist run and send the buffered audio first, so the opening words are not lost.
+6. Close the microphone at the end of speech, on cancel, or when the wrist drops.
+
+### Rules
+
+- Off by default. Push-to-talk always remains available through the app and a tile.
+- Do not listen when the watch is off the wrist, charging, in theater or bedtime mode, or in a call.
+- Offer a pause option and a battery level below which it switches itself off.
+- A screen-on from a touch or a notification is not a raise. Ignore it where the watch allows telling them apart.
+- Speech near the watch may be somebody else talking. Show clearly that it is listening, and make cancelling one tap.
+- Commands such as PC shutdown keep their countdown, which limits the damage of a false trigger.
+
+### Test first
+
+Build a throwaway prototype on the real watch before the full feature:
+
+- Can the service reopen the microphone from the background after hours of idling?
+- Does Wear OS stop the service, and does it recover? After a reboot the user may have to open the app again.
+- How does screen-on behave with the always-on display enabled?
+- How long from raising the wrist until audio is captured?
+- Battery use over a full day, with the feature on and off. Early guesses are under 1% a day idle and a few percent with about 100 raises; neither is measured.
+
+### Acceptance criteria
+
+- [ ] Raising the watch and speaking runs a command without touching it
+- [ ] Raising it in silence sends no audio
+- [ ] The first word is not cut off
+- [ ] It still works after a full day of wear
+
+## Later: wake word
+
+Detect it on the device, so audio is not streamed constantly. Android needs a foreground service with a visible notification. Expect notable battery use; leave it off by default and skip it on the watch.

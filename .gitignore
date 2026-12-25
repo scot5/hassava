@@ -1,0 +1,8 @@
+# Scratch files the skills write (issue bodies, replies, commit messages)
+.agents/tmp/
+
+.gradle/
+.kotlin/
+build/
+local.properties
+.env
