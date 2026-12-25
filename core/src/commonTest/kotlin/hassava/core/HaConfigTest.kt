@@ -23,6 +23,7 @@ class HaConfigTest {
     }
 
     @Test
+    @Suppress("S1313") // RFC 1918 private addresses on purpose: the test verifies they count as local.
     fun lanIpCountsAsLocal() {
         assertNotNull(HaConfig("http://192.168.1.20:8123", "token").insecureWarning)
         assertNotNull(HaConfig("http://10.0.0.5:8123", "token").insecureWarning)

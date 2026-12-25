@@ -1,5 +1,11 @@
 package hassava.core
 
+private const val WS = "ws://"
+private const val WSS = "wss://"
+private const val HTTP = "http://"
+private const val HTTPS = "https://"
+private const val WS_PATH = "/api/websocket"
+
 /**
  * HA connection settings. The URL is normalized to the WebSocket endpoint.
  * Per spec 01, ws:// is allowed only for local addresses, and then with a
@@ -14,16 +20,16 @@ class HaConfig(url: String, val token: String) {
         val trimmed = url.trim().trimEnd('/')
         require(trimmed.isNotEmpty()) { "HA URL is empty" }
         val ws = when {
-            trimmed.startsWith("wss://") -> trimmed
-            trimmed.startsWith("ws://") -> trimmed
-            trimmed.startsWith("https://") -> "wss://" + trimmed.removePrefix("https://")
-            trimmed.startsWith("http://") -> "ws://" + trimmed.removePrefix("http://")
-            else -> "ws://$trimmed"
+            trimmed.startsWith(WSS) -> trimmed
+            trimmed.startsWith(WS) -> trimmed
+            trimmed.startsWith(HTTPS) -> WSS + trimmed.removePrefix(HTTPS)
+            trimmed.startsWith(HTTP) -> WS + trimmed.removePrefix(HTTP)
+            else -> WS + trimmed
         }
-        val endpoint = ws.trimEnd('/') + "/api/websocket"
+        val endpoint = ws.trimEnd('/') + WS_PATH
         val host = endpoint
-            .removePrefix("wss://")
-            .removePrefix("ws://")
+            .removePrefix(WSS)
+            .removePrefix(WS)
             .substringBefore('/')
             .let { authority ->
                 if (authority.startsWith("[")) authority.substringBefore(']') + "]"
@@ -31,7 +37,7 @@ class HaConfig(url: String, val token: String) {
             }
             .removeSurrounding("[", "]")
         require(host.isNotEmpty()) { "HA URL has no host: $url" }
-        if (endpoint.startsWith("ws://")) {
+        if (endpoint.startsWith(WS)) {
             if (isLocalHost(host)) {
                 insecureWarning = "Unencrypted ws:// to $host: the access token goes in clear text. " +
                     "Acceptable for local testing; use https:// (wss://) everywhere else."

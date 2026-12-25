@@ -19,7 +19,7 @@ interface HaTransport {
     suspend fun close()
 }
 
-interface HaTransportFactory {
+fun interface HaTransportFactory {
     /** Opens the socket; throws when the connection cannot be established. */
     suspend fun connect(url: String): HaTransport
 }

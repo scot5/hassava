@@ -38,6 +38,8 @@ When you add a module, add its build, lint and test commands to this table in th
 
 Gradle needs `JAVA_HOME`. If it is not set, point it at a local JDK for the command, such as the `jbr` folder inside the IntelliJ IDEA install. The Android SDK path is in `local.properties`, which is not committed.
 
+Dependency versions are locked: each module has a committed `gradle.lockfile`. After changing a version in `gradle/libs.versions.toml`, regenerate the locks with `./gradlew --write-locks` and commit the updated lockfiles in the same change.
+
 ## Architecture rules
 
 These come from the specs. Breaking one is a bug.

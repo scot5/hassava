@@ -16,6 +16,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonObject
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
@@ -90,48 +91,9 @@ class HaClient(
             sendCommand(HaFrame.Text(runMessage(id, text, conversationId, pipelineId, deviceId)))
             var conversation = conversationId
             for (message in messages) {
-                when (message) {
-                    is ServerMessage.ConnectionLost -> {
-                        send(PipelineEvent.ConnectionLost)
-                        updateState { it.copy(status = AssistStatus.ERROR, error = message.error) }
-                        break
-                    }
-                    is ServerMessage.Result -> {
-                        if (!message.success) {
-                            val failure = HaError.PipelineFailure(
-                                message.errorCode ?: "unknown",
-                                message.errorMessage ?: "Unknown error",
-                            )
-                            send(PipelineEvent.Failed(failure.code, failure.message))
-                            updateState { it.copy(status = AssistStatus.ERROR, error = failure) }
-                            break
-                        }
-                    }
-                    is ServerMessage.Event -> {
-                        val event = parsePipelineEvent(message.event, conversation) ?: continue
-                        if (event is PipelineEvent.RunStarted) conversation = event.conversationId
-                        send(event)
-                        when (event) {
-                            is PipelineEvent.ReplyReceived ->
-                                updateState { it.copy(replyText = event.text) }
-                            is PipelineEvent.RunFinished -> {
-                                updateState { it.copy(status = AssistStatus.IDLE) }
-                                break
-                            }
-                            is PipelineEvent.Failed -> {
-                                updateState {
-                                    it.copy(
-                                        status = AssistStatus.ERROR,
-                                        error = HaError.PipelineFailure(event.code, event.message),
-                                    )
-                                }
-                                break
-                            }
-                            else -> Unit
-                        }
-                    }
-                    else -> Unit
-                }
+                val progress = handleRunMessage(message, conversation, this::send)
+                conversation = progress.conversationId
+                if (progress.finished) break
             }
         } catch (e: CancellationException) {
             throw e
@@ -168,41 +130,52 @@ class HaClient(
     private suspend fun connectionLoop() {
         var backoff = reconnectInitialDelay
         while (currentCoroutineContext().isActive) {
-            var session: HaTransport? = null
-            var loginExpired = false
-            try {
-                val open = transportFactory.connect(config.webSocketUrl)
-                session = open
-                mutex.withLock { transport = open }
-                sessionLoop(open)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: HaException) {
-                if (e.error is HaError.LoginExpired) {
-                    loginExpired = true
-                    updateState { it.copy(status = AssistStatus.ERROR, error = e.error) }
-                    mutex.withLock { connectSignal.completeExceptionally(e) }
-                } else {
-                    onDisconnect(e.error)
-                }
-            } catch (e: Exception) {
-                onDisconnect(HaError.Unreachable)
-            } finally {
-                mutex.withLock {
-                    transport = null
-                    connected = false
-                    if (!loginExpired) connectSignal = CompletableDeferred()
-                }
-                try {
-                    session?.close()
-                } catch (_: Exception) {
-                }
-            }
-            if (loginExpired) break
+            if (!connectOnce()) break
             if (!currentCoroutineContext().isActive) break
             delay(backoff)
             backoff = minOf(backoff + backoff, reconnectMaxDelay)
         }
+    }
+
+    /** One connection attempt; returns false when the loop must stop (login expired). */
+    private suspend fun connectOnce(): Boolean {
+        var session: HaTransport? = null
+        var loginExpired = false
+        try {
+            val open = transportFactory.connect(config.webSocketUrl)
+            session = open
+            mutex.withLock { transport = open }
+            sessionLoop(open)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: HaException) {
+            loginExpired = handleConnectionFailure(e)
+        } catch (e: Exception) {
+            onDisconnect(HaError.Unreachable)
+        } finally {
+            mutex.withLock {
+                transport = null
+                connected = false
+                if (!loginExpired) connectSignal = CompletableDeferred()
+            }
+            try {
+                session?.close()
+            } catch (_: Exception) {
+                // The socket is already gone; there is nothing left to close.
+            }
+        }
+        return !loginExpired
+    }
+
+    /** Handles a failed session; returns true when the token was rejected. */
+    private suspend fun handleConnectionFailure(e: HaException): Boolean {
+        if (e.error !is HaError.LoginExpired) {
+            onDisconnect(e.error)
+            return false
+        }
+        updateState { it.copy(status = AssistStatus.ERROR, error = e.error) }
+        mutex.withLock { connectSignal.completeExceptionally(e) }
+        return true
     }
 
     /** Runs one socket session until it fails. Authentication happens in-band. */
@@ -270,5 +243,71 @@ class HaClient(
 
     private fun updateState(transform: (AssistState) -> AssistState) {
         _state.value = transform(_state.value)
+    }
+
+    /** Outcome of one server message of an active run. */
+    private data class RunProgress(val conversationId: String?, val finished: Boolean)
+
+    /** Handles one server message of an active run; [RunProgress.finished] stops the run loop. */
+    private suspend fun handleRunMessage(
+        message: ServerMessage,
+        conversationId: String?,
+        sendEvent: suspend (PipelineEvent) -> Unit,
+    ): RunProgress = when (message) {
+        is ServerMessage.ConnectionLost -> {
+            sendEvent(PipelineEvent.ConnectionLost)
+            updateState { it.copy(status = AssistStatus.ERROR, error = message.error) }
+            RunProgress(conversationId, finished = true)
+        }
+        is ServerMessage.Result -> RunProgress(conversationId, handleRunResult(message, sendEvent))
+        is ServerMessage.Event -> handleRunEvent(message.event, conversationId, sendEvent)
+        else -> RunProgress(conversationId, finished = false)
+    }
+
+    /** Handles the result confirmation of a run command; returns true when the run is over. */
+    private suspend fun handleRunResult(
+        message: ServerMessage.Result,
+        sendEvent: suspend (PipelineEvent) -> Unit,
+    ): Boolean {
+        if (message.success) return false
+        val failure = HaError.PipelineFailure(
+            message.errorCode ?: "unknown",
+            message.errorMessage ?: "Unknown error",
+        )
+        sendEvent(PipelineEvent.Failed(failure.code, failure.message))
+        updateState { it.copy(status = AssistStatus.ERROR, error = failure) }
+        return true
+    }
+
+    /** Handles one pipeline event; returns the updated conversation and whether the run is over. */
+    private suspend fun handleRunEvent(
+        event: JsonObject,
+        conversationId: String?,
+        sendEvent: suspend (PipelineEvent) -> Unit,
+    ): RunProgress {
+        val parsed = parsePipelineEvent(event, conversationId)
+            ?: return RunProgress(conversationId, finished = false)
+        val conversation = if (parsed is PipelineEvent.RunStarted) parsed.conversationId else conversationId
+        sendEvent(parsed)
+        return when (parsed) {
+            is PipelineEvent.ReplyReceived -> {
+                updateState { it.copy(replyText = parsed.text) }
+                RunProgress(conversation, finished = false)
+            }
+            is PipelineEvent.RunFinished -> {
+                updateState { it.copy(status = AssistStatus.IDLE) }
+                RunProgress(conversation, finished = true)
+            }
+            is PipelineEvent.Failed -> {
+                updateState {
+                    it.copy(
+                        status = AssistStatus.ERROR,
+                        error = HaError.PipelineFailure(parsed.code, parsed.message),
+                    )
+                }
+                RunProgress(conversation, finished = true)
+            }
+            else -> RunProgress(conversation, finished = false)
+        }
     }
 }
