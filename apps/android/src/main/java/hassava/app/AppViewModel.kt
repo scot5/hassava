@@ -67,6 +67,31 @@ class AppViewModel(
      */
     private var currentInput: AndroidAudioInput? = null
 
+    /**
+     * Generation of the thread, bumped whenever the thread is cleared. Events
+     * of a run that belongs to an earlier thread are discarded, so a late
+     * reply cannot repopulate a cleared thread or restore its conversation id
+     * (spec 06: after Clear the next message has no follow-up context).
+     */
+    private var threadGeneration = 0
+
+    /**
+     * Collectors of the active runs, so [clearThread] can stop a run that
+     * still waits for the connection and never reached the core, where
+     * cancelActiveRun could not retract it.
+     */
+    private var voiceRunJob: Job? = null
+    private var typedRunJob: Job? = null
+
+    /**
+     * Synchronous admission reservation of a typed run, like [currentInput]
+     * does for voice: until the core publishes PROCESSING, a second send
+     * would pass the status guards and its run would retire this one,
+     * stranding the accepted message without a reply. Released when the
+     * run's collector ends.
+     */
+    private var typedRunPending = false
+
     init {
         viewModelScope.launch {
             val url = store.get(KEY_URL)
@@ -146,17 +171,20 @@ class AppViewModel(
         // the state yet must not start a second collector — unless the state
         // says SPEAKING, where a press interrupts the reply (spec 01).
         if (currentInput != null && _uiState.value.status != AssistStatus.SPEAKING) return false
+        // A typed run the core has not published yet owns admission.
+        if (typedRunPending) return false
         val input = AndroidAudioInput(context)
         currentInput = input
-        viewModelScope.launch {
+        val generation = threadGeneration
+        voiceRunJob = viewModelScope.launch {
             try {
                 c.runVoice(input, AndroidAudioOutput(), chatThread.conversationId).collect { event ->
-                    handleRunEvent(event)
+                    if (generation == threadGeneration) handleRunEvent(event)
                 }
             } catch (e: HaException) {
                 // Expected connection failures (for example login expired);
                 // the core state already carries the error.
-                chatThread.appendError(e.error.toString())
+                if (generation == threadGeneration) chatThread.appendError(e.error.toString())
             } finally {
                 if (currentInput === input) currentInput = null
             }
@@ -173,34 +201,53 @@ class AppViewModel(
      * (start_stage "intent", spec 01). Admission follows the same rules as
      * hold-to-talk: refused while listening or processing, interrupts playback
      * while speaking. The message appears in the thread immediately; the reply
-     * is appended when it arrives.
+     * is appended when it arrives. Returns true when the message was accepted;
+     * the caller clears the input field only on acceptance, so a refused send
+     * never loses the typed text.
      */
-    fun sendTyped(text: String) {
+    fun sendTyped(text: String): Boolean {
         val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
-        val c = client ?: return
+        if (trimmed.isEmpty()) return false
+        val c = client ?: return false
         when (_uiState.value.status) {
             AssistStatus.DISCONNECTED,
             AssistStatus.LISTENING,
             AssistStatus.PROCESSING,
-            -> return
+            -> return false
             else -> Unit
         }
-        if (currentInput != null && _uiState.value.status != AssistStatus.SPEAKING) return
+        if (currentInput != null && _uiState.value.status != AssistStatus.SPEAKING) return false
+        if (typedRunPending) return false
+        typedRunPending = true
+        val generation = threadGeneration
         chatThread.appendUserMessage(trimmed, typed = true)
-        viewModelScope.launch {
+        typedRunJob = viewModelScope.launch {
             try {
                 c.runTyped(trimmed, chatThread.conversationId).collect { event ->
-                    handleRunEvent(event)
+                    if (generation == threadGeneration) handleRunEvent(event)
                 }
             } catch (e: HaException) {
-                chatThread.appendError(e.error.toString())
+                if (generation == threadGeneration) chatThread.appendError(e.error.toString())
+            } finally {
+                typedRunPending = false
             }
         }
+        return true
     }
 
-    /** Clears the thread and resets the conversation id (spec 06 clear action). */
+    /**
+     * Clears the thread and resets the conversation id (spec 06 clear action).
+     * The active runs are retired too: a run still waiting for the connection
+     * is stopped through its collector job so it never dispatches, a
+     * registered run through the core, and the generation guard discards
+     * events already buffered for delivery — nothing of the cleared thread
+     * repopulates it or restores the old conversation id.
+     */
     fun clearThread() {
+        threadGeneration++
+        voiceRunJob?.cancel()
+        typedRunJob?.cancel()
+        client?.cancelActiveRun()
         chatThread.clear()
     }
 
@@ -237,6 +284,11 @@ class AppViewModel(
     private suspend fun startClient(config: HaConfig) {
         client?.stop()
         stateJob?.cancel()
+        // The new client starts a fresh thread: retire the old runs and
+        // discard their late events, like [clearThread] does.
+        threadGeneration++
+        voiceRunJob?.cancel()
+        typedRunJob?.cancel()
         val c = HaClient(
             config,
             transportFactory(),

@@ -14,14 +14,24 @@ of spec 03 later: each reply can carry a card rendered as a thread item.
   the app closes. Nothing is written to disk; HA already sees every
   transcript because it runs the pipeline.
 - **Clear action.** A clear button empties the thread and starts a fresh HA
-  `conversation_id`, so the next message has no follow-up context. A voice
-  command ("clear the conversation") should do the same later, through an
-  integration tool like `control_client` (spec 02); the button is in scope
-  now, the voice path is not.
+  `conversation_id`, so the next message has no follow-up context. Clear also
+  retires any active run: a run still waiting for the connection is cancelled
+  so it never dispatches, and late events of a retired run are discarded, so
+  they cannot repopulate the cleared thread or restore the old conversation
+  id. A voice command ("clear the conversation") should do the same later,
+  through an integration tool like `control_client` (spec 02); the button is
+  in scope now, the voice path is not.
 - **Typed input.** A message field next to the hold-to-talk button; typed
   messages appear in the thread like spoken ones (SPEC.md capability
   "Typed input as an alternative"). The core already supports typed runs
-  (`start_stage` `intent`, spec 01).
+  (`start_stage` `intent`, spec 01). Admission follows hold-to-talk
+  (spec 01 § State machine): refused while listening, processing or
+  disconnected; while a reply plays, sending stops playback and starts the
+  typed run. The draft is cleared only when the send is accepted. While the
+  connection is down, a typed message is accepted, appears in the thread and
+  is sent when the connection recovers (decision with the owner,
+  2026-12-25); at most one message waits, and Clear cancels it. A Cancel
+  that reaches waiting submissions is a follow-up.
 
 ## Layout
 
@@ -40,7 +50,10 @@ of spec 03 later: each reply can carry a card rendered as a thread item.
 - Follow-up questions keep the HA `conversation_id` until the thread is
   cleared.
 - Starting to talk while a reply is playing stops playback (spec 01 § State
-  machine).
+  machine); a typed send does the same.
+- The message list follows appended messages while the reader is at the end;
+  a reader scrolled up keeps their position. The typed draft survives
+  rotation and screen switches.
 - The thread survives rotation (shares the fix with issue #6); it does not
   survive process death — session-only means session-only.
 - Cards (milestone 5, spec 03) render as thread items; "keep recent cards in

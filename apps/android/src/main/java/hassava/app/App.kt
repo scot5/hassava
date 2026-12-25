@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material3.Button
@@ -31,11 +32,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,9 +56,12 @@ fun HassavaTheme(content: @Composable () -> Unit) {
 @Composable
 fun App(viewModel: AppViewModel) {
     val state by viewModel.uiState.collectAsState()
+    // The draft lives above the screen switch and is saveable, so it
+    // survives rotation and a trip to the settings screen (spec 06).
+    var typedText by rememberSaveable { mutableStateOf("") }
     when (state.screen) {
         Screen.SETTINGS -> SettingsScreen(state, viewModel)
-        Screen.TALK -> TalkScreen(state, viewModel)
+        Screen.TALK -> TalkScreen(state, viewModel, typedText) { typedText = it }
     }
 }
 
@@ -101,7 +107,12 @@ private fun SettingsScreen(state: UiState, viewModel: AppViewModel) {
 }
 
 @Composable
-private fun TalkScreen(state: UiState, viewModel: AppViewModel) {
+private fun TalkScreen(
+    state: UiState,
+    viewModel: AppViewModel,
+    typedText: String,
+    onTypedTextChange: (String) -> Unit,
+) {
     val context = LocalContext.current
     // The system permission dialog; the user presses and holds again after granting.
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -110,7 +121,30 @@ private fun TalkScreen(state: UiState, viewModel: AppViewModel) {
     val busy = state.status == AssistStatus.LISTENING ||
         state.status == AssistStatus.PROCESSING ||
         state.status == AssistStatus.SPEAKING
-    var typedText by remember { mutableStateOf("") }
+    // Send admission mirrors AppViewModel.sendTyped: refused while
+    // disconnected, listening or processing; allowed while a reply plays,
+    // where sending interrupts the playback (spec 01).
+    val sendEnabled = typedText.isNotBlank() &&
+        state.status != AssistStatus.DISCONNECTED &&
+        state.status != AssistStatus.LISTENING &&
+        state.status != AssistStatus.PROCESSING
+
+    // The message list follows appended messages while the reader sits at
+    // the end of the thread; a reader reviewing older messages keeps their
+    // position (spec 06). rememberLazyListState also restores the scroll
+    // position across rotation.
+    val listState = rememberLazyListState()
+    var previousCount by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(state.thread.size) {
+        val count = state.thread.size
+        val before = previousCount
+        previousCount = count
+        // The first layout keeps the position the list state restored.
+        if (count == 0 || before == null || count <= before) return@LaunchedEffect
+        val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index
+        val wasAtEnd = before == 0 || lastVisible == null || lastVisible >= before - 1
+        if (wasAtEnd) listState.animateScrollToItem(count - 1)
+    }
 
     Scaffold { padding ->
         Column(modifier = Modifier.padding(padding).imePadding().fillMaxSize()) {
@@ -137,6 +171,7 @@ private fun TalkScreen(state: UiState, viewModel: AppViewModel) {
             // The chat thread: one continuous session-only list (spec 06).
             // Cards (milestone 5, spec 03) render as thread items here later.
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
@@ -195,17 +230,18 @@ private fun TalkScreen(state: UiState, viewModel: AppViewModel) {
             ) {
                 OutlinedTextField(
                     value = typedText,
-                    onValueChange = { typedText = it },
+                    onValueChange = onTypedTextChange,
                     modifier = Modifier.weight(1f),
                     placeholder = { Text("Type a message…") },
                     singleLine = true,
                 )
                 Button(
                     onClick = {
-                        viewModel.sendTyped(typedText)
-                        typedText = ""
+                        // Clear the draft only when the send was accepted,
+                        // so a refused send never loses the typed text.
+                        if (viewModel.sendTyped(typedText)) onTypedTextChange("")
                     },
-                    enabled = typedText.isNotBlank() && !busy,
+                    enabled = sendEnabled,
                 ) {
                     Text("Send")
                 }
