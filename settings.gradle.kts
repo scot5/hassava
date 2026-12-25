@@ -14,3 +14,4 @@ dependencyResolutionManagement {
 rootProject.name = "hassava"
 include(":core")
 include(":cli")
+include(":apps:android")

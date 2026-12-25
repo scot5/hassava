@@ -16,6 +16,10 @@ class HaConfig(url: String, val token: String) {
     val webSocketUrl: String
     val insecureWarning: String?
 
+    /** The http(s) origin of the HA instance, used to resolve relative URLs
+     * such as the tts-end audio URL (spec 01). */
+    val httpBaseUrl: String
+
     init {
         val trimmed = url.trim().trimEnd('/')
         require(trimmed.isNotEmpty()) { "HA URL is empty" }
@@ -55,7 +59,18 @@ class HaConfig(url: String, val token: String) {
             insecureWarning = null
         }
         webSocketUrl = endpoint
+        val scheme = if (endpoint.startsWith(WSS)) HTTPS else HTTP
+        httpBaseUrl = scheme + endpoint
+            .removePrefix(WSS)
+            .removePrefix(WS)
+            .substringBefore('/')
     }
+
+    /** Resolves a possibly relative URL from HA (for example the tts-end audio
+     * URL) against this instance. Absolute URLs pass through unchanged. */
+    fun resolveUrl(url: String): String =
+        if (url.startsWith(HTTP) || url.startsWith(HTTPS)) url
+        else httpBaseUrl + if (url.startsWith("/")) url else "/$url"
 }
 
 private fun isLocalHost(host: String): Boolean {

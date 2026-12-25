@@ -86,6 +86,51 @@ class HaProtocolTest {
     }
 
     @Test
+    fun parsesVoiceEvents() {
+        val runStart = Json.parseToJsonElement(
+            """{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-1","runner_data":{"stt_binary_handler_id":7,"timeout":60}},"timestamp":"t"}""",
+        ).jsonObject
+        assertEquals(
+            PipelineEvent.RunStarted("conv-1", "pid-1", "en", sttBinaryHandlerId = 7),
+            parsePipelineEvent(runStart),
+        )
+        // Older HA puts the handler id directly in the event data.
+        val oldRunStart = Json.parseToJsonElement(
+            """{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-1","stt_binary_handler_id":5},"timestamp":"t"}""",
+        ).jsonObject
+        assertEquals(5, (parsePipelineEvent(oldRunStart) as PipelineEvent.RunStarted).sttBinaryHandlerId)
+
+        val sttStart = Json.parseToJsonElement("""{"type":"stt-start","data":{"engine":"stt.x"},"timestamp":"t"}""").jsonObject
+        assertEquals(PipelineEvent.SttStarted(null), parsePipelineEvent(sttStart))
+
+        val sttEnd = Json.parseToJsonElement(
+            """{"type":"stt-end","data":{"stt_output":{"text":"Turn on the light"}},"timestamp":"t"}""",
+        ).jsonObject
+        assertEquals(PipelineEvent.TranscriptReceived("Turn on the light"), parsePipelineEvent(sttEnd))
+
+        val ttsEnd = Json.parseToJsonElement(
+            """{"type":"tts-end","data":{"tts_output":{"url":"/api/tts_proxy/abc.mp3","mime_type":"audio/mpeg"}},"timestamp":"t"}""",
+        ).jsonObject
+        assertEquals(
+            PipelineEvent.TtsAudioReady("/api/tts_proxy/abc.mp3", "audio/mpeg"),
+            parsePipelineEvent(ttsEnd),
+        )
+    }
+
+    @Test
+    fun buildsVoiceRunMessage() {
+        val json = Json.parseToJsonElement(voiceRunMessage(4, 16000, "conv-1", null, "device-1")).jsonObject
+        assertEquals(4, json["id"]?.jsonPrimitive?.intOrNull)
+        assertEquals("assist_pipeline/run", json["type"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("stt", json["start_stage"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("tts", json["end_stage"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(16000, json["input"]?.jsonObject?.get("sample_rate")?.jsonPrimitive?.intOrNull)
+        assertEquals("conv-1", json["conversation_id"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("device-1", json["device_id"]?.jsonPrimitive?.contentOrNull)
+        assertNull(json["pipeline"])
+    }
+
+    @Test
     fun unknownInputIsUnknown() {
         assertEquals(ServerMessage.Unknown, parseServerMessage("not json"))
         assertEquals(ServerMessage.Unknown, parseServerMessage("""{"type":"something-else"}"""))

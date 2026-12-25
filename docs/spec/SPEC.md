@@ -42,6 +42,8 @@ A voice assistant client for Home Assistant (HA). HA stays the brain: it runs sp
 - **A custom HA integration is required.** Tool calls run inside HA, not in the client, so HA needs a component that forwards them to the right device.
 - **No MQTT.** The integration creates the entities, so a client needs one connection and one login, with no broker.
 - **Project name: hassava.** Modules and packages use it, for example `core/` with package `hassava.core`. The license is still open.
+- **AGP 9 module structure.** AGP 9 no longer allows the Kotlin Multiplatform plugin next to `com.android.application` or `com.android.library`, so each app entry point is a plain Android module (for example `apps/android/`) and shared code stays in `core/` behind AGP's Android-KMP library plugin. Compose UI inside an entry module uses the Jetpack Compose artifacts; the shared Compose Multiplatform `ui/` module arrives with the desktop milestone.
+- **Minimum SDK 26** (Android 8) for the phone app; raise it deliberately, together in `core/` and the app.
 
 ### Suggested repository layout
 

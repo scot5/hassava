@@ -33,10 +33,11 @@ Run the checks of every module you touched before you call a task done.
 | `probe-watch/` (local only) | `probe-watch/` | `./gradlew assembleDebug lintDebug` |
 | `core/` | repo root | `./gradlew :core:build :core:jvmTest` (no lint configured yet) |
 | `cli/` | repo root | `./gradlew :cli:build` (no lint configured yet) |
+| `apps/android/` | repo root | `./gradlew :apps:android:assembleDebug :apps:android:lintDebug` |
 
 When you add a module, add its build, lint and test commands to this table in the same change.
 
-Gradle needs `JAVA_HOME`. If it is not set, point it at a local JDK for the command, such as the `jbr` folder inside the IntelliJ IDEA install. The Android SDK path is in `local.properties`, which is not committed.
+Gradle needs `JAVA_HOME` pointed at a **full JDK** (one that includes `jlink`): the IntelliJ JBR has no `jlink`, and javac targets above Java 8 plus AGP's JDK-image transform fail without it. Unpack a JDK (for example Temurin) in a local folder and point `JAVA_HOME` at it for the command. The Android SDK path is in `local.properties`, which is not committed.
 
 Dependency versions are locked and artifacts are checksum-verified: each module has a committed `gradle.lockfile`, and `gradle/verification-metadata.xml` pins dependency checksums. After changing a version in `gradle/libs.versions.toml` or adding a dependency, regenerate both with `./gradlew --write-locks --write-verification-metadata sha256` and commit the updated files in the same change.
 

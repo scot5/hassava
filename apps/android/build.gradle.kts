@@ -1,0 +1,39 @@
+plugins {
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.compose.compiler)
+}
+
+// AGP 9 keeps the Android entry point in a plain app module (built-in Kotlin);
+// the shared code lives in core/ behind the Android-KMP library plugin.
+android {
+    namespace = "hassava.app"
+    compileSdk { version = release(37) { minorApiLevel = 2 } }
+    defaultConfig {
+        applicationId = "hassava.app"
+        minSdk = 26
+        targetSdk = 37
+        versionCode = 1
+        versionName = "0.2"
+    }
+    buildFeatures {
+        compose = true
+    }
+    // JVM 11: the Compose and androidx libraries are built with JVM target 11,
+    // and their inline functions cannot be inlined into 1.8 bytecode. Gradle
+    // runs on a full JDK (JAVA_HOME, see AGENTS.md): the IntelliJ JBR has no
+    // jlink, which javac targets above Java 8 need.
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_11
+        targetCompatibility = JavaVersion.VERSION_11
+    }
+}
+
+dependencies {
+    implementation(project(":core"))
+    implementation(platform(libs.androidx.compose.bom))
+    implementation(libs.androidx.compose.ui)
+    implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.security.crypto)
+}

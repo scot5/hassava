@@ -65,8 +65,8 @@ internal fun parseServerMessage(text: String): ServerMessage {
 
 /**
  * Parses one pipeline event of an assist_pipeline/run subscription. Returns null
- * for event types this milestone does not use yet (stt-*, tts-*, intent-progress,
- * wake_word-*); those arrive with the voice loop in milestone 2.
+ * for event types the client does not use (intent-progress, tts-start,
+ * wake_word-*).
  */
 internal fun parsePipelineEvent(event: JsonObject, currentConversationId: String? = null): PipelineEvent? {
     val data = event["data"].obj()
@@ -75,7 +75,21 @@ internal fun parsePipelineEvent(event: JsonObject, currentConversationId: String
             conversationId = data?.get("conversation_id").str() ?: currentConversationId ?: "",
             pipelineId = data?.get("pipeline").str() ?: "",
             language = data?.get("language").str() ?: "",
+            // Current HA puts the handler id in runner_data; older versions put
+            // it directly in the event data or in stt-start.
+            sttBinaryHandlerId = data.sttBinaryHandlerId(),
         )
+        "stt-start" -> PipelineEvent.SttStarted(sttBinaryHandlerId = data.sttBinaryHandlerId())
+        "stt-end" -> PipelineEvent.TranscriptReceived(
+            text = data?.get("stt_output")?.obj()?.get("text").str() ?: "",
+        )
+        "tts-end" -> {
+            val output = data?.get("tts_output")?.obj()
+            PipelineEvent.TtsAudioReady(
+                url = output?.get("url").str() ?: "",
+                mimeType = output?.get("mime_type").str(),
+            )
+        }
         "intent-start" -> PipelineEvent.IntentStarted(
             engine = data?.get("engine").str() ?: "",
             language = data?.get("language").str() ?: "",
@@ -108,6 +122,11 @@ private fun findSpeechText(output: JsonObject?): String? {
         ?: speech["ssml"]?.obj()?.get("speech").str()
 }
 
+/** The stt binary handler id, from runner_data (current HA) or the event data (older HA). */
+internal fun JsonObject?.sttBinaryHandlerId(): Int? =
+    this?.get("runner_data")?.obj()?.get("stt_binary_handler_id")?.int()
+        ?: this?.get("stt_binary_handler_id")?.int()
+
 internal fun authMessage(token: String): String = buildJsonObject {
     put("type", "auth")
     put("access_token", token)
@@ -129,6 +148,27 @@ internal fun runMessage(
     put("start_stage", "intent")
     put("end_stage", "intent")
     putJsonObject("input") { put("text", text) }
+    if (conversationId != null) put("conversation_id", conversationId)
+    if (pipelineId != null) put("pipeline", pipelineId)
+    if (deviceId != null) put("device_id", deviceId)
+}.toString()
+
+/**
+ * Starts a voice run: audio streams from the microphone (start_stage "stt")
+ * and the reply comes back as synthesized speech (end_stage "tts"), spec 01.
+ */
+internal fun voiceRunMessage(
+    id: Int,
+    sampleRate: Int,
+    conversationId: String?,
+    pipelineId: String?,
+    deviceId: String?,
+): String = buildJsonObject {
+    put("id", id)
+    put("type", "assist_pipeline/run")
+    put("start_stage", "stt")
+    put("end_stage", "tts")
+    putJsonObject("input") { put("sample_rate", sampleRate) }
     if (conversationId != null) put("conversation_id", conversationId)
     if (pipelineId != null) put("pipeline", pipelineId)
     if (deviceId != null) put("device_id", deviceId)

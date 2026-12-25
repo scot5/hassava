@@ -14,6 +14,7 @@ Shared Kotlin Multiplatform module. No UI and no direct platform calls. Targets:
 - HA WebSocket API over `wss://`. Allow `ws://` only for local addresses, with a warning. Local means: `localhost`, `.local` names, the loopback literals (`127.0.0.0/8`, `::1`) and complete RFC 1918 IPv4 literals (`10/8`, `172.16/12`, `192.168/16`). A DNS name that merely starts with a range prefix is not local, and URLs with userinfo (`user:password@host`) are rejected, so the local-only check always sees the real destination host.
 - Sign in through HA's OAuth flow. A long-lived token is acceptable for early development only.
 - Store tokens in the platform's secure storage, never in plain files or logs.
+- Early development (milestone 2 app): the app takes the HA URL and a long-lived token in a settings screen and keeps them in the platform's secure storage (Android: EncryptedSharedPreferences, see `apps/android`). OAuth sign-in replaces the long-lived token later.
 - Support a local and a remote URL and pick whichever is reachable.
 - Reconnect automatically with increasing delay, then register again.
 
@@ -53,6 +54,8 @@ interface AudioOutput { suspend fun play(url: String); fun stop() }
 interface SecureStore { /* get, put, delete */ }
 interface DeviceController { /* see 02-device-control.md */ }
 ```
+
+Implemented for Android in `apps/android` (milestone 2): `AndroidAudioInput` (AudioRecord, 16 kHz mono PCM chunks), `AndroidAudioOutput` (MediaPlayer), `AndroidSecureStore` (EncryptedSharedPreferences). `DeviceController` arrives with the device-control milestone.
 
 ## Errors the user must be able to tell apart
 

@@ -293,6 +293,202 @@ class HaClientTest {
         assertEquals(AssistStatus.IDLE, client.state.value.status)
     }
 
+    @Test
+    fun voiceRunStreamsAudioAndPlaysReply() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        val input = FakeAudioInput()
+        val output = FakeAudioOutput()
+        val events = mutableListOf<PipelineEvent>()
+        val job = launch { client.runVoice(input, output).toList(events) }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val command = lastRunCommand(transport)
+        assertEquals("stt", command["start_stage"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("tts", command["end_stage"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(16000, command["input"]?.jsonObject?.get("sample_rate")?.jsonPrimitive?.intOrNull)
+        val id = command["id"]!!.jsonPrimitive.intOrNull!!
+
+        transport.serverSends("""{"id":$id,"type":"result","success":true,"result":null}""")
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-1","runner_data":{"stt_binary_handler_id":3,"timeout":60}},"timestamp":"t"}}""",
+        )
+        // No audio may flow before stt-start (spec 01).
+        input.send(byteArrayOf(1, 2))
+        runCurrent()
+        assertTrue(transport.sent.none { it is HaFrame.Binary })
+
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-start","data":{"engine":"stt.x"},"timestamp":"t"}}""",
+        )
+        awaitUntil { transport.sent.any { it is HaFrame.Binary } }
+        val chunk = transport.sent.filterIsInstance<HaFrame.Binary>().first()
+        // Every binary chunk is prefixed with the handler id byte.
+        assertEquals(3, chunk.data[0].toInt())
+        assertEquals(1, chunk.data[1].toInt())
+        assertEquals(2, chunk.data[2].toInt())
+        assertEquals(AssistStatus.LISTENING, client.state.value.status)
+
+        // Releasing the button completes the input flow; the handler byte
+        // alone marks the end of speech.
+        input.stop()
+        awaitUntil { transport.sent.filterIsInstance<HaFrame.Binary>().any { it.data.size == 1 } }
+        val endByte = transport.sent.filterIsInstance<HaFrame.Binary>().last()
+        assertEquals(1, endByte.data.size)
+        assertEquals(3, endByte.data[0].toInt())
+        awaitUntil { client.state.value.status == AssistStatus.PROCESSING }
+
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-end","data":{"stt_output":{"text":"Turn on the light"}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"intent-end","data":{"intent_output":{"response":{"speech":{"plain":{"speech":"The light is on"}}},"conversation_id":"conv-1","continue_conversation":false}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"tts-end","data":{"tts_output":{"url":"/api/tts_proxy/abc.mp3","mime_type":"audio/mpeg"}},"timestamp":"t"}}""",
+        )
+        awaitUntil { output.played.isNotEmpty() }
+        // The relative tts-end URL is resolved against the HA URL (spec 01).
+        assertEquals(listOf("http://ha.local:8123/api/tts_proxy/abc.mp3"), output.played)
+        assertEquals(AssistStatus.SPEAKING, client.state.value.status)
+
+        output.finishPlayback()
+        transport.serverSends("""{"id":$id,"type":"event","event":{"type":"run-end","data":null,"timestamp":"t"}}""")
+        job.join()
+        assertEquals(AssistStatus.IDLE, client.state.value.status)
+        assertEquals("Turn on the light", client.state.value.transcript)
+        assertEquals("The light is on", client.state.value.replyText)
+        assertTrue(events.contains(PipelineEvent.TranscriptReceived("Turn on the light")))
+        assertTrue(
+            events.any {
+                it is PipelineEvent.TtsAudioReady && it.url == "http://ha.local:8123/api/tts_proxy/abc.mp3"
+            },
+        )
+    }
+
+    @Test
+    fun cancelStopsRecordingAndPlayback() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        val input = FakeAudioInput()
+        val output = FakeAudioOutput()
+        val job = launch { client.runVoice(input, output).collect {} }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id = lastRunCommand(transport)["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends("""{"id":$id,"type":"result","success":true,"result":null}""")
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-1","runner_data":{"stt_binary_handler_id":3}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-start","data":{},"timestamp":"t"}}""",
+        )
+        awaitUntil { input.startCount == 1 }
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"tts-end","data":{"tts_output":{"url":"/api/tts_proxy/abc.mp3"}},"timestamp":"t"}}""",
+        )
+        awaitUntil { output.played.isNotEmpty() }
+        assertEquals(AssistStatus.SPEAKING, client.state.value.status)
+
+        client.cancelActiveRun()
+        job.join()
+        // Cancelling stops both recording and playback (spec 01).
+        assertTrue(input.stopCount >= 1)
+        assertEquals(1, output.stopCount)
+        awaitUntil { client.state.value.status == AssistStatus.IDLE }
+        awaitUntil { transport.sentTexts().any { it.contains("unsubscribe_events") } }
+    }
+
+    @Test
+    fun noSpeechMapsToNoSpeechDetected() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        val input = FakeAudioInput()
+        val output = FakeAudioOutput()
+        val events = mutableListOf<PipelineEvent>()
+        val job = launch { client.runVoice(input, output).toList(events) }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id = lastRunCommand(transport)["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends("""{"id":$id,"type":"result","success":true,"result":null}""")
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-1","runner_data":{"stt_binary_handler_id":3}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-start","data":{},"timestamp":"t"}}""",
+        )
+        awaitUntil { input.startCount == 1 }
+        input.stop()
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"error","data":{"code":"stt-no-text-recognized","message":"No text recognized"},"timestamp":"t"}}""",
+        )
+        job.join()
+        assertTrue(client.state.value.error is HaError.NoSpeechDetected)
+        assertEquals(AssistStatus.ERROR, client.state.value.status)
+        assertTrue(events.contains(PipelineEvent.Failed("stt-no-text-recognized", "No text recognized")))
+    }
+
+    @Test
+    fun micPermissionMissingSurfacesError() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        val output = FakeAudioOutput()
+        val events = mutableListOf<PipelineEvent>()
+        val job = launch { client.runVoice(DeniedAudioInput(), output).toList(events) }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id = lastRunCommand(transport)["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends("""{"id":$id,"type":"result","success":true,"result":null}""")
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-1","runner_data":{"stt_binary_handler_id":3}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-start","data":{},"timestamp":"t"}}""",
+        )
+        job.join()
+        assertTrue(client.state.value.error is HaError.MicPermissionMissing)
+        assertEquals(AssistStatus.ERROR, client.state.value.status)
+        assertTrue(events.any { it is PipelineEvent.Failed && it.code == "mic-permission-missing" })
+    }
+
+    @Test
+    fun talkingOverAReplyStopsPlayback() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        val firstInput = FakeAudioInput()
+        val firstOutput = FakeAudioOutput()
+        val first = launch { client.runVoice(firstInput, firstOutput).collect {} }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id1 = lastRunCommand(transport)["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends("""{"id":$id1,"type":"result","success":true,"result":null}""")
+        transport.serverSends(
+            """{"id":$id1,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-1","runner_data":{"stt_binary_handler_id":3}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id1,"type":"event","event":{"type":"stt-start","data":{},"timestamp":"t"}}""",
+        )
+        awaitUntil { firstInput.startCount == 1 }
+        firstInput.stop()
+        transport.serverSends(
+            """{"id":$id1,"type":"event","event":{"type":"tts-end","data":{"tts_output":{"url":"/api/tts_proxy/abc.mp3"}},"timestamp":"t"}}""",
+        )
+        awaitUntil { firstOutput.played.isNotEmpty() }
+
+        // Starting to talk while a reply is playing stops playback (spec 01).
+        val second = launch { client.runVoice(FakeAudioInput(), FakeAudioOutput()).collect {} }
+        awaitUntil { firstOutput.stopCount == 1 }
+        awaitUntil { transport.sentTexts().count { it.contains("assist_pipeline/run") } >= 2 }
+        val id2 = lastRunCommand(transport)["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends("""{"id":$id2,"type":"result","success":true,"result":null}""")
+        transport.serverSends(
+            """{"id":$id2,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-2","runner_data":{"stt_binary_handler_id":4}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id2,"type":"event","event":{"type":"stt-start","data":{},"timestamp":"t"}}""",
+        )
+        transport.serverSends("""{"id":$id2,"type":"event","event":{"type":"run-end","data":null,"timestamp":"t"}}""")
+        second.join()
+        transport.serverSends("""{"id":$id1,"type":"event","event":{"type":"run-end","data":null,"timestamp":"t"}}""")
+        first.join()
+        assertEquals(AssistStatus.IDLE, client.state.value.status)
+    }
+
     private suspend fun TestScope.connectClient(factory: FakeTransportFactory): Pair<HaClient, FakeTransport> {
         val client = HaClient(
             HaConfig("http://ha.local:8123", "TOKEN"),
