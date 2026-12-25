@@ -27,8 +27,8 @@ import { basename, dirname, join } from 'node:path'
 const MARKER = 'pr-review-skill'
 // Review bots. Turn one on only once it is installed on the repository: with CodeRabbit on and not
 // installed, the script would keep asking for a review that never comes.
-const USE_CODERABBIT = false
-const USE_SONAR = false
+const USE_CODERABBIT = true
+const USE_SONAR = true
 const CR_SLOT_MINUTES = 60 // CodeRabbit: one included review per hour, shared by the repository
 const CR_STALL_MINUTES = 45 // a request with no review, no limit notice and no running check after this is lost
 const RECENT_CLOSED_MS = 2 * 3600000 // closed PRs whose reviews can still hold the slot
