@@ -74,7 +74,7 @@ Registration and commands run over the client's own HA WebSocket connection, thr
 
 **Volume (milestone 3).** The command is `volume.set` with `arguments.volume` a float from 0.0 to 1.0 of the stream maximum. Android sets the music stream (`AudioManager.STREAM_MUSIC`), the stream the app plays its replies on. HA exposes the volume as a `number` entity (0 to 1, step 0.01, slider) on the client's device; moving the slider sends the command and waits for the result, so the entity state only changes when the client confirms it.
 
-**The integration** is a standard custom component with a config flow (a single entry, no credentials). Install: copy `ha-integration/custom_components/hassava` into HA's `config/custom_components/`, restart HA, then add "hassava" under Settings → Devices & services. Developed against HA 2026.12.3, whose validation engine is `probatio`; the integration falls back to `voluptuous` on older HA versions.
+**The integration** is a standard custom component with a config flow (a single entry, no credentials). Install: copy `ha-integration/custom_components/hassava` into HA's `config/custom_components/`, restart HA, then add "hassava" under Settings → Devices & services. Developed against HA 2026.12.3, whose validation engine is `probatio`; the integration falls back to `voluptuous` on older HA versions. On HA 2026.12 each command schema must declare its own `type` key as a literal — undeclared keys are rejected ("not a valid option at 'type'"), which cost a debug cycle against a real HA on 2026-12-25.
 
 ## Message format
 

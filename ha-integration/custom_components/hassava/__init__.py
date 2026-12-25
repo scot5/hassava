@@ -32,8 +32,12 @@ from .hub import HassavaHub
 
 _LOGGER = logging.getLogger(__name__)
 
+# Each schema declares its own "type" literal: on HA 2026.12 (probatio)
+# undeclared keys are rejected, so a schema without "type" refuses every
+# message ("not a valid option at 'type'"). Found against a real HA.
 REGISTER_SCHEMA = websocket_api.BASE_COMMAND_MESSAGE_SCHEMA.extend(
     {
+        vol.Required("type"): COMMAND_REGISTER,
         vol.Required("client_id"): cv.string,
         vol.Required("name"): cv.string,
         vol.Required("platform"): cv.string,
@@ -42,10 +46,13 @@ REGISTER_SCHEMA = websocket_api.BASE_COMMAND_MESSAGE_SCHEMA.extend(
     }
 )
 
-SUBSCRIBE_SCHEMA = websocket_api.BASE_COMMAND_MESSAGE_SCHEMA.extend({})
+SUBSCRIBE_SCHEMA = websocket_api.BASE_COMMAND_MESSAGE_SCHEMA.extend(
+    {vol.Required("type"): COMMAND_SUBSCRIBE}
+)
 
 COMMAND_RESULT_SCHEMA = websocket_api.BASE_COMMAND_MESSAGE_SCHEMA.extend(
     {
+        vol.Required("type"): COMMAND_RESULT,
         vol.Required("command_id"): cv.string,
         vol.Required("result"): vol.In(RESULT_VALUES),
         vol.Optional("error"): cv.string,
