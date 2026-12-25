@@ -63,7 +63,7 @@ Registration and commands run over the client's own HA WebSocket connection, thr
 
 1. **Register** — client to HA, once per connection, right after auth:
    `{"id": N, "type": "hassava/register", "client_id": "<stable id>", "name": "<device name>", "platform": "android", "app_version": "<version>", "capabilities": ["volume"]}`
-   The result carries `{"device_id": "<HA device registry id>"}`. The client keeps the device_id and passes it as `device_id` in every Assist run (spec 01). When the integration is not installed HA answers `unknown_command`; the client then continues without device features — the voice loop must keep working. The integration stores the HA user behind the connection with the session: a re-register from a different user is rejected while the existing session is online, so a known client_id cannot be hijacked; same-user reconnects and takeovers of offline sessions keep working. The client registers again every 5 minutes while the connection stays up (an integration reload drops the sessions while the socket stays open), and retries with a fresh message id when an acknowledgement is lost.
+   The result carries `{"device_id": "<HA device registry id>"}`. The client keeps the device_id and passes it as `device_id` in every Assist run (spec 01). When the integration is not installed HA answers `unknown_command`; the client then continues without device features — the voice loop must keep working. The integration stores the HA user behind the connection with the session: a re-register from a different user is rejected while the existing session is online, so a known client_id cannot be hijacked; same-user reconnects and takeovers of offline sessions keep working. The client registers again every 5 minutes while the connection stays up (an integration reload drops the sessions while the socket stays open), retries with a fresh message id when an acknowledgement is lost, and retries a failed register or subscribe at the next interval, so an integration installed or re-enabled while the socket stays open starts working without a reconnect.
 2. **Subscribe** — client to HA, right after registering:
    `{"id": M, "type": "hassava/subscribe_commands"}`. The integration records the subscription id as the address it pushes command events to. The disconnect callback is installed earlier, at register time, in `connection.subscriptions` keyed by the register message id; HA runs every cancel callback when the socket closes, which is how the integration marks the client's entities unavailable — including a client that registered but never subscribed. The client retries the subscribe with a fresh message id when its acknowledgement is lost: the integration records the subscription before it answers, so a lost acknowledgement must not end command collection.
 3. **Command** — integration to client, as an event on the subscription id:
@@ -89,7 +89,7 @@ Registration and commands run over the client's own HA WebSocket connection, thr
 
 - The client answers with the same `id` and a result.
 - Expired commands are dropped, so a shutdown never fires hours late.
-- Duplicate IDs are ignored: the client remembers each id until its command expires, not for a fixed number of commands.
+- Duplicate IDs are ignored: the client remembers each id until its command expires, across re-registrations on the same connection, not for a fixed number of commands.
 
 ## Safety
 

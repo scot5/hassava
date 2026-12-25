@@ -663,32 +663,52 @@ class HaClient(
      * connection; a reconnect registers again. While the connection stays up
      * it registers again every [reRegisterInterval]: an integration reload
      * drops the sessions while the client's socket stays open, and only a
-     * fresh register restores command delivery (spec 02).
+     * fresh register restores command delivery (spec 02). A failed register
+     * or subscribe is retried at the next interval instead of ending the
+     * session, so an integration installed or re-enabled while the socket
+     * stays open starts working without a reconnect.
      */
     private suspend fun registerAndCollectCommands() {
         val info = clientInfo ?: return
         val capabilities = deviceController?.capabilities() ?: emptySet()
+        // Duplicate command ids are remembered until their command expires
+        // (spec 02) across re-registrations on this connection: a replay on
+        // a new subscription inside the expiry window is still dropped.
+        val seen = mutableMapOf<String, Instant>()
         while (currentCoroutineContext().isActive) {
-            val newDeviceId = registerWithRetry(info, capabilities) ?: return
-            mutex.withLock { deviceId = newDeviceId }
-
-            // Subscribe, with the same retry: HA records the subscription
-            // before it answers, so a lost acknowledgement must not end
-            // command collection. Every attempt shares one channel, so a
-            // command HA pushes to any recorded subscription id still arrives.
-            val commandChannel = Channel<ServerMessage>(Channel.UNLIMITED)
-            val attemptIds = mutableListOf<Int>()
-            try {
-                if (!subscribeWithRetry(commandChannel, attemptIds)) return
-                // Collect until the connection drops (collectCommands returns)
-                // or the re-register interval elapses (timeout: loop and
-                // register again).
-                val dropped = withTimeoutOrNull(reRegisterInterval) { collectCommands(commandChannel) }
-                if (dropped != null) return
-            } finally {
-                mutex.withLock { attemptIds.forEach { pending.remove(it) } }
-                commandChannel.close()
+            val newDeviceId = registerWithRetry(info, capabilities)
+            if (newDeviceId != null) {
+                mutex.withLock { deviceId = newDeviceId }
+                // Subscribe, with the same retry: HA records the subscription
+                // before it answers, so a lost acknowledgement must not end
+                // command collection. Every attempt shares one channel, so a
+                // command HA pushes to any recorded subscription id arrives.
+                val commandChannel = Channel<ServerMessage>(Channel.UNLIMITED)
+                val attemptIds = mutableListOf<Int>()
+                try {
+                    if (subscribeWithRetry(commandChannel, attemptIds)) {
+                        // Collect until the connection drops (collectCommands
+                        // returns) or the re-register interval elapses
+                        // (timeout: loop and register again).
+                        val dropped = withTimeoutOrNull(reRegisterInterval) {
+                            collectCommands(commandChannel, seen)
+                        }
+                        if (dropped != null) return
+                        continue
+                    }
+                } finally {
+                    mutex.withLock { attemptIds.forEach { pending.remove(it) } }
+                    commandChannel.close()
+                }
             }
+            // Registration or subscription failed — the integration is not
+            // installed, is reloading, or its acknowledgements were lost.
+            // Wait for the next interval and try again: the integration may
+            // be installed or re-enabled while this socket stays open, and
+            // only a fresh register restores command delivery (spec 02). The
+            // voice loop is unaffected either way, and a dead connection
+            // cancels this coroutine.
+            delay(reRegisterInterval)
         }
     }
 
@@ -758,14 +778,14 @@ class HaClient(
     /**
      * Executes the commands HA pushes on the subscription (spec 02). Expired
      * and duplicate command ids are dropped before they reach the controller.
+     * [seen] is owned by the caller so duplicate ids stay remembered across
+     * re-registrations on the same connection.
      */
-    private suspend fun collectCommands(commandChannel: Channel<ServerMessage>) {
+    private suspend fun collectCommands(
+        commandChannel: Channel<ServerMessage>,
+        seen: MutableMap<String, Instant>,
+    ) {
         val controller = deviceController
-        // Ids are remembered until their command expires (spec 02: duplicate
-        // ids are ignored), not for a fixed number of commands: evicting an
-        // id early would let a replayed command execute again inside its
-        // expiry window.
-        val seen = mutableMapOf<String, Instant>()
         for (message in commandChannel) {
             when (message) {
                 is ServerMessage.ConnectionLost -> break

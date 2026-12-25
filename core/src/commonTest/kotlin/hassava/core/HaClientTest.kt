@@ -1035,6 +1035,79 @@ class HaClientTest {
     }
 
     @Test
+    fun duplicateCommandIdSurvivesReregistration() = runTest {
+        val factory = FakeTransportFactory()
+        val controller = FakeDeviceController()
+        val (_, transport, subscriptionId) = connectRegisteredClient(
+            factory, controller, reRegisterInterval = 200.milliseconds,
+        )
+        transport.serverSends(
+            commandEvent(subscriptionId, "cmd-1", "volume.set", "{}", "2026-12-25T12:05:00Z"),
+        )
+        awaitUntil { controller.executed.size == 1 }
+        // The re-register interval elapses: answer the new register and
+        // subscribe so command collection restarts on a new subscription.
+        advanceTimeBy(300)
+        runCurrent()
+        awaitUntil { transport.sentTexts().count { it.contains("hassava/register") } >= 2 }
+        val registers = transport.sentTexts()
+            .filter { it.contains("hassava/register") }
+            .map { Json.parseToJsonElement(it).jsonObject }
+        val secondRegisterId = registers[1]["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends(
+            """{"id":$secondRegisterId,"type":"result","success":true,"result":{"device_id":"dev-123"}}""",
+        )
+        awaitUntil { transport.sentTexts().count { it.contains("hassava/subscribe_commands") } >= 2 }
+        val subscribes = transport.sentTexts()
+            .filter { it.contains("hassava/subscribe_commands") }
+            .map { Json.parseToJsonElement(it).jsonObject }
+        val secondSubscriptionId = subscribes[1]["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends("""{"id":$secondSubscriptionId,"type":"result","success":true}""")
+        // Replay the same command id on the new subscription, still inside
+        // its expiry window: the dedup state survives re-registration, so
+        // the replay is dropped (spec 02).
+        transport.serverSends(
+            commandEvent(secondSubscriptionId, "cmd-1", "volume.set", "{}", "2026-12-25T12:05:00Z"),
+        )
+        advanceTimeBy(100)
+        runCurrent()
+        assertEquals(1, controller.executed.size)
+    }
+
+    @Test
+    fun failedReregisterRetriesAtNextInterval() = runTest {
+        val factory = FakeTransportFactory()
+        val controller = FakeDeviceController()
+        val (_, transport, _) = connectRegisteredClient(
+            factory, controller, reRegisterInterval = 200.milliseconds,
+        )
+        // The periodic re-register lands while the integration is unloaded.
+        advanceTimeBy(300)
+        runCurrent()
+        awaitUntil { transport.sentTexts().count { it.contains("hassava/register") } >= 2 }
+        val registers = transport.sentTexts()
+            .filter { it.contains("hassava/register") }
+            .map { Json.parseToJsonElement(it).jsonObject }
+        val secondRegisterId = registers[1]["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends(
+            """{"id":$secondRegisterId,"type":"result","success":false,"error":{"code":"not_loaded","message":"hassava is not set up"}}""",
+        )
+        // The client must not give up: at the next interval it registers
+        // again, and once the integration is back, command delivery resumes.
+        advanceTimeBy(300)
+        runCurrent()
+        awaitUntil { transport.sentTexts().count { it.contains("hassava/register") } >= 3 }
+        val allRegisters = transport.sentTexts()
+            .filter { it.contains("hassava/register") }
+            .map { Json.parseToJsonElement(it).jsonObject }
+        val thirdRegisterId = allRegisters[2]["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends(
+            """{"id":$thirdRegisterId,"type":"result","success":true,"result":{"device_id":"dev-123"}}""",
+        )
+        awaitUntil { transport.sentTexts().count { it.contains("hassava/subscribe_commands") } >= 2 }
+    }
+
+    @Test
     fun sessionMessagesAndRunsKeepIncreasingIds() = runTest {
         val factory = FakeTransportFactory()
         val controller = FakeDeviceController()
