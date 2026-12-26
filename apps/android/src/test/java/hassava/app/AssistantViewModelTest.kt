@@ -67,7 +67,7 @@ class AssistantViewModelTest {
         // The main thread has the exchange; the sheet thread stays empty.
         assertEquals(
             listOf(
-                ThreadItem.UserMessage(0, "Turn on the light", typed = true, pending = false),
+                ThreadItem.UserMessage(0, "Turn on the light", typed = true, pending = false, sent = true),
                 ThreadItem.AssistantReply(1, "The light is on"),
             ),
             main.uiState.value.thread,
@@ -104,7 +104,7 @@ class AssistantViewModelTest {
         // The sheet thread has the exchange; the main thread stays empty.
         assertEquals(
             listOf(
-                ThreadItem.UserMessage(0, "What time is it", typed = false, pending = false),
+                ThreadItem.UserMessage(0, "What time is it", typed = false, pending = false, sent = true),
                 ThreadItem.AssistantReply(1, "It is noon"),
             ),
             sheet.uiState.value.thread,

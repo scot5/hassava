@@ -216,7 +216,7 @@ class RunHost(
             try {
                 c.runVoice(input, audioOutputFactory(), chatThread.conversationId, owner = runOwner)
                     .collect { event ->
-                        if (generation == threadGeneration) handleRunEvent(event, bubbleId)
+                        if (generation == threadGeneration) handleRunEvent(event, bubbleId, typed = false)
                     }
             } catch (e: HaException) {
                 // Expected connection failures (for example login expired);
@@ -271,7 +271,7 @@ class RunHost(
         typedRunJob = scope.launch {
             try {
                 c.runTyped(trimmed, chatThread.conversationId, owner = runOwner).collect { event ->
-                    if (generation == threadGeneration) handleRunEvent(event, bubbleId)
+                    if (generation == threadGeneration) handleRunEvent(event, bubbleId, typed = true)
                 }
             } catch (e: HaException) {
                 if (generation == threadGeneration) chatThread.appendError(e.error.toString())
@@ -384,12 +384,24 @@ class RunHost(
      * messages are appended by [sendTyped] directly; [IntentStarted] is not
      * double-counted because typed runs append on send. [bubbleId] is the
      * receiving run's own bubble, captured at launch (issue #30).
+     *
+     * The busy animation stops once the message is sent (issue #38
+     * follow-up): for voice when the transcript arrives, for typed when HA
+     * accepts the run ([RunStarted]). The cancel button stays until the run
+     * ends.
      */
-    private fun handleRunEvent(event: PipelineEvent, bubbleId: Long) {
+    private fun handleRunEvent(event: PipelineEvent, bubbleId: Long, typed: Boolean) {
         when (event) {
-            is PipelineEvent.RunStarted -> chatThread.setConversationId(event.conversationId)
-            is PipelineEvent.TranscriptReceived ->
+            is PipelineEvent.RunStarted -> {
+                chatThread.setConversationId(event.conversationId)
+                // Typed: HA accepted the run, the message is sent.
+                if (typed) chatThread.markUserMessageSent(bubbleId)
+            }
+            is PipelineEvent.TranscriptReceived -> {
                 chatThread.setUserMessageText(bubbleId, event.text)
+                // Voice: the transcript arrived, the message is sent.
+                chatThread.markUserMessageSent(bubbleId)
+            }
             is PipelineEvent.ReplyReceived -> {
                 // The pending bubble keeps its cancel control through TTS
                 // preparation (status stays PROCESSING until tts-end sets

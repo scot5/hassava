@@ -151,7 +151,7 @@ class AppViewModelTest {
         assertEquals(AssistStatus.IDLE, vm.uiState.value.status)
         assertEquals(
             listOf(
-                ThreadItem.UserMessage(0, "Turn on the kitchen light", typed = true, pending = false),
+                ThreadItem.UserMessage(0, "Turn on the kitchen light", typed = true, pending = false, sent = true),
                 ThreadItem.AssistantReply(1, "The kitchen light is on"),
             ),
             vm.uiState.value.thread,
@@ -214,12 +214,15 @@ class AppViewModelTest {
         runCurrent()
 
         // The transcript fills the placeholder in place, still pending.
+        // The message is now sent: the busy animation stops (issue #38).
         transport.serverSends(
             """{"id":$id,"type":"event","event":{"type":"stt-end","data":{"stt_output":{"text":"Turn on the light"}},"timestamp":"t"}}""",
         )
         runCurrent()
         assertEquals(
-            listOf(ThreadItem.UserMessage(0, "Turn on the light", typed = false, pending = true)),
+            listOf(
+                ThreadItem.UserMessage(0, "Turn on the light", typed = false, pending = true, sent = true),
+            ),
             vm.uiState.value.thread,
         )
 
@@ -233,7 +236,7 @@ class AppViewModelTest {
         assertEquals(AssistStatus.IDLE, vm.uiState.value.status)
         assertEquals(
             listOf(
-                ThreadItem.UserMessage(0, "Turn on the light", typed = false, pending = false),
+                ThreadItem.UserMessage(0, "Turn on the light", typed = false, pending = false, sent = true),
                 ThreadItem.AssistantReply(1, "The light is on"),
             ),
             vm.uiState.value.thread,

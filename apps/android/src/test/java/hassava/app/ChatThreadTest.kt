@@ -37,6 +37,32 @@ class ChatThreadTest {
     }
 
     @Test
+    fun markUserMessageSent_setsSentFlag() = runTest {
+        val thread = ChatThread()
+        val id = thread.appendPendingUserMessage("hello", typed = true)
+
+        thread.markUserMessageSent(id)
+
+        assertEquals(
+            ThreadItem.UserMessage(id, "hello", typed = true, pending = true, sent = true),
+            thread.items.value[0],
+        )
+    }
+
+    @Test
+    fun markUserMessageSent_ignoresUnknownId() = runTest {
+        val thread = ChatThread()
+        thread.appendPendingUserMessage("hello", typed = true)
+
+        thread.markUserMessageSent(999)
+
+        assertEquals(
+            ThreadItem.UserMessage(0, "hello", typed = true, pending = true, sent = false),
+            thread.items.value[0],
+        )
+    }
+
+    @Test
     fun finishUserMessage_dropsPendingButKeepsMessage() = runTest {
         val thread = ChatThread()
         val id = thread.appendPendingUserMessage("hello", typed = true)

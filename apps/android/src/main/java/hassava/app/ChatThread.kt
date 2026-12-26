@@ -9,16 +9,22 @@ import kotlinx.coroutines.flow.update
 sealed interface ThreadItem {
     /**
      * The user's message: a spoken transcript or typed text. While [pending]
-     * is true the run behind it is still active: the bubble shows the busy
-     * animation and a cancel button, and cancelling removes the bubble from
-     * the thread (issue #30). [text] is empty while a voice placeholder
-     * waits for its transcript; the placeholder is filled in place.
+     * is true the run behind it is still active: the bubble shows a cancel
+     * button, and cancelling removes the bubble from the thread (issue #30).
+     * [text] is empty while a voice placeholder waits for its transcript;
+     * the placeholder is filled in place. While [pending] is true and [sent]
+     * is false the bubble shows the busy animation: the message is still
+     * being recorded or transmitted. [sent] becomes true once the message
+     * has been successfully sent — the transcript arrived (voice) or HA
+     * accepted the run (typed) — and the busy animation stops, while the
+     * cancel button stays until the run ends (issue #38 follow-up).
      */
     data class UserMessage(
         val id: Long,
         val text: String,
         val typed: Boolean,
         val pending: Boolean = false,
+        val sent: Boolean = false,
     ) : ThreadItem
 
     /**
@@ -76,6 +82,20 @@ class ChatThread {
         _items.update { items ->
             items.map { item ->
                 if (item is ThreadItem.UserMessage && item.id == id) item.copy(text = text) else item
+            }
+        }
+    }
+
+    /**
+     * Marks the message behind [id] as sent: the busy animation stops (the
+     * message has been transmitted), while the cancel button stays until
+     * the run ends (issue #38 follow-up). For voice this is called when the
+     * transcript arrives; for typed when HA accepts the run.
+     */
+    fun markUserMessageSent(id: Long) {
+        _items.update { items ->
+            items.map { item ->
+                if (item is ThreadItem.UserMessage && item.id == id) item.copy(sent = true) else item
             }
         }
     }

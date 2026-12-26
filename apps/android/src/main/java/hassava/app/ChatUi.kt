@@ -76,9 +76,13 @@ internal fun ThreadList(
 }
 
 /** One chat bubble in the thread (spec 06). Cards join this in milestone 5.
- * A pending user bubble shows the busy animation and a cancel button;
- * cancelling removes the bubble (issue #30). A playing reply bubble offers
- * a stop button (spec 01: cancel works from every active state). */
+ * A pending user bubble shows a cancel button; cancelling removes the bubble
+ * (issue #30). The busy animation shows only while the message is still
+ * being recorded or transmitted ([pending] && ![sent]); once the message is
+ * sent — transcript arrived (voice) or HA accepted the run (typed) — the
+ * animation stops and the cancel button stays until the run ends (issue #38
+ * follow-up). A playing reply bubble offers a stop button (spec 01: cancel
+ * works from every active state). */
 @Composable
 internal fun ThreadItemBubble(item: ThreadItem, onCancel: () -> Unit) {
     when (item) {
@@ -99,7 +103,8 @@ internal fun ThreadItemBubble(item: ThreadItem, onCancel: () -> Unit) {
                     // The busy animation sits left of the message, vertically
                     // centered; a voice placeholder has no text yet, so the
                     // animation is its content until the transcript fills in.
-                    if (item.pending) {
+                    // It stops once the message is sent (issue #38 follow-up).
+                    if (item.pending && !item.sent) {
                         BusyDots(color = MaterialTheme.colorScheme.onPrimaryContainer)
                         Spacer(Modifier.width(8.dp))
                     }

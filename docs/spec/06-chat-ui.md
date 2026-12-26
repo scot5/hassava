@@ -42,16 +42,23 @@ of spec 03 later: each reply can carry a card rendered as a thread item.
   slot is only released once that run is active or its collector ends.
 - **In-progress messages carry their own Cancel** (issue #30, decision with
   the owner 2026-12-25). A run in progress shows as a pending bubble in the
-  thread with an animated "…" and a cancel button on the bubble — there is no
-  separate Cancel button at the bottom. A voice run shows a placeholder
-  bubble from the press; the transcript fills it in place when HA sends it.
-  The reply ends the pending state. Cancelling removes the run's bubble from
-  the thread. A run cancelled while still waiting for the connection is never
-  transmitted; a connected run may already have sent its command, which
-  cancel cannot undo (spec 01). A reply that is playing offers a stop button
-  on its bubble (spec 01: cancel works from every active state). Only the
-  active run's bubbles ever show a cancel or stop control — an old bubble's
-  button cannot cancel a newer run (issue #30).
+  thread with a cancel button on the bubble — there is no separate Cancel
+  button at the bottom. A voice run shows a placeholder bubble from the
+  press; the transcript fills it in place when HA sends it. The reply ends
+  the pending state. Cancelling removes the run's bubble from the thread. A
+  run cancelled while still waiting for the connection is never transmitted;
+  a connected run may already have sent its command, which cancel cannot
+  undo (spec 01). A reply that is playing offers a stop button on its
+  bubble (spec 01: cancel works from every active state). Only the active
+  run's bubbles ever show a cancel or stop control — an old bubble's button
+  cannot cancel a newer run (issue #30).
+- **Busy animation stops when the message is sent** (issue #38 follow-up).
+  The animated "…" on an outgoing bubble shows only while the message is
+  still being recorded or transmitted: for voice until the transcript
+  arrives, for typed until HA accepts the run (`run-start`). Once the
+  message is sent, the animation stops and the cancel button stays until
+  the run ends — the user sees their message is with HA, not still being
+  recorded.
 
 ## Layout
 
