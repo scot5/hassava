@@ -167,9 +167,24 @@ improvements come first (SPEC.md). Area: `app`.
   warning and an action that opens the main app. If the microphone permission
   is missing, the sheet says so and offers the same action; the main app
   requests the permission on its own hold-to-talk press.
-- **Follow-up.** Starting to listen immediately on invocation is split off
-  (issue #35); the sheet ships with the hold-to-talk button (owner decision
-  2026-12-25).
+- **Listen on invocation.** When the system assistant gesture shows the
+  session, the sheet starts a voice run immediately instead of waiting for
+  the talk button (issue #35, owner decision 2026-12-26). The run starts in
+  tap mode (issue #38): the on-device VAD (issue #37) ends speech on
+  silence, and Cancel stays reachable in every active state (spec 01 §
+  State machine) — a second tap on the button cancels, as does the cancel
+  control on the pending bubble. Auto-listen is skipped when no valid HA
+  profile is stored or the microphone permission is missing; the sheet
+  shows its warning and the button keeps its permission hint. On a cold
+  start the run starts once the shared connection leaves DISCONNECTED
+  (authenticated, or failed — where it waits for the connection like a
+  button press does, issue #30); while another screen's run is active,
+  admission refuses and the user talks via the button (spec 01: one run at
+  a time). Hiding the sheet cancels a pending auto-listen, so a hidden
+  session never starts a run when the connection recovers. What happens
+  after a reply — listen again automatically for follow-up questions or
+  fall back to the button — is still open (owner decision pending, split
+  off from issue #35).
 - **Android 12+.** On Android 11 and earlier the platform requires a
   `RecognitionService` component in the voice interaction service
   description, which hassava does not provide; the assistant sheet targets
@@ -183,4 +198,5 @@ improvements come first (SPEC.md). Area: `app`.
 - [ ] The hold button does not move while a gesture is in progress
 - [ ] Typed input works as an alternative to hold-to-talk
 - [ ] The assistant sheet opens over the current app with its own session thread and hold-to-talk (on device)
+- [ ] The assistant sheet starts listening immediately when invoked with the system assistant gesture (on device)
 - [ ] The sheet's thread and conversation id stay separate from the main app's thread

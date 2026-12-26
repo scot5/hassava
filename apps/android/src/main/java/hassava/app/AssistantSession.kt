@@ -97,8 +97,9 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context) {
         owner.handleLifecycleEvent(Lifecycle.Event.ON_START)
         owner.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
         // Re-showing after a hide holds the connection again (spec 06:
-        // hiding counts as closing).
-        viewModel?.onShown()
+        // hiding counts as closing) and starts listening right away
+        // (issue #35: the gesture invocation begins a voice run).
+        viewModel?.onInvocation()
     }
 
     override fun onHide() {

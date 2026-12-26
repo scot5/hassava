@@ -29,6 +29,9 @@ import kotlin.test.assertTrue
  * ids, the sheet reports when hassava is not configured, the waiting slot and
  * cancellation are scoped across the two screens (CodeRabbit review of PR
  * #36), and hiding the sheet counts as closing (owner decision 2026-12-25).
+ * Issue #35: the system gesture invocation starts listening immediately,
+ * waits for a cold connection, and stays silent without a profile, without
+ * the microphone permission, during another screen's run, or once hidden.
  */
 class AssistantViewModelTest {
 
@@ -334,8 +337,120 @@ class AssistantViewModelTest {
         runCurrent()
     }
 
+    @Test
+    fun invocationStartsListeningImmediately() = runSheetTest { factory, sheet, main, _ ->
+        val transport = connect(main, factory)
+
+        // The system assistant gesture invokes the sheet (issue #35): a
+        // voice run starts right away, without a press on the talk button.
+        sheet.onInvocation()
+        runCurrent()
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        awaitUntil { sheet.uiState.value.status == AssistStatus.LISTENING }
+        // Tap-mode semantics (issue #38): the VAD ends speech on silence and
+        // a second tap on the button cancels the run.
+        assertTrue(sheet.uiState.value.tapModeActive)
+        assertEquals(1, sheet.uiState.value.thread.size)
+        // The main app's thread stays untouched (issue #33).
+        assertTrue(main.uiState.value.thread.isEmpty())
+    }
+
+    @Test
+    fun invocationWithoutProfileDoesNotListen() = runSheetTest { factory, sheet, _, _ ->
+        // No stored profile: no connection can come up, so auto-listen must
+        // not wait for one (issue #35); the sheet shows its warning.
+        sheet.onInvocation()
+        runCurrent()
+        assertFalse(sheet.uiState.value.configured)
+        assertEquals(AssistStatus.DISCONNECTED, sheet.uiState.value.status)
+        assertTrue(sheet.uiState.value.thread.isEmpty())
+        assertTrue(factory.transports.isEmpty())
+    }
+
+    @Test
+    fun invocationWithoutMicPermissionDoesNotListen() =
+        runSheetTest(micPermission = { false }) { factory, sheet, main, _ ->
+            val transport = connect(main, factory)
+
+            // The session window cannot show the permission dialog; the
+            // button keeps its hint (issue #35).
+            sheet.onInvocation()
+            runCurrent()
+            assertEquals(AssistStatus.IDLE, sheet.uiState.value.status)
+            assertTrue(transport.sentTexts().none { it.contains("assist_pipeline/run") })
+            assertTrue(sheet.uiState.value.thread.isEmpty())
+        }
+
+    @Test
+    fun coldInvocationWaitsForTheConnection() = runSheetTest { factory, sheet, main, _ ->
+        // Cold start: a profile is stored but the connection is still being
+        // established (no auth_ok yet, status DISCONNECTED).
+        main.saveSettings("http://ha.local:8123", "TOKEN")
+        runCurrent()
+        val transport = factory.transports.last()
+        transport.serverSends("""{"type":"auth_required","ha_version":"2026.1.0"}""")
+        runCurrent()
+        assertEquals(AssistStatus.DISCONNECTED, sheet.uiState.value.status)
+
+        // The invocation waits for the connection instead of starting a run
+        // that admission would refuse (issue #35).
+        sheet.onInvocation()
+        runCurrent()
+        assertTrue(transport.sentTexts().none { it.contains("assist_pipeline/run") })
+
+        // Authenticated: the run starts right away.
+        transport.serverSends("""{"type":"auth_ok","ha_version":"2026.1.0"}""")
+        runCurrent()
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        awaitUntil { sheet.uiState.value.status == AssistStatus.LISTENING }
+    }
+
+    @Test
+    fun hiddenSheetCancelsPendingAutoListen() = runSheetTest { factory, sheet, main, _ ->
+        // Cold start with the invocation waiting for the connection.
+        main.saveSettings("http://ha.local:8123", "TOKEN")
+        runCurrent()
+        val transport = factory.transports.last()
+        transport.serverSends("""{"type":"auth_required","ha_version":"2026.1.0"}""")
+        runCurrent()
+        sheet.onInvocation()
+        runCurrent()
+
+        // Hiding counts as closing (spec 06): the pending auto-listen is
+        // cancelled, so the recovering connection never starts a run and a
+        // hidden session never dispatches a command (issue #35).
+        sheet.onHidden()
+        transport.serverSends("""{"type":"auth_ok","ha_version":"2026.1.0"}""")
+        runCurrent()
+        runCurrent()
+        assertEquals(AssistStatus.IDLE, sheet.uiState.value.status)
+        assertTrue(transport.sentTexts().none { it.contains("assist_pipeline/run") })
+        assertTrue(sheet.uiState.value.thread.isEmpty())
+    }
+
+    @Test
+    fun invocationDuringAnotherScreensRunDoesNotListen() = runSheetTest { factory, sheet, main, _ ->
+        val transport = connect(main, factory)
+
+        // The main app is mid-run (spec 01: one run at a time).
+        assertTrue(main.startTalking())
+        runCurrent()
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        awaitUntil { main.uiState.value.status == AssistStatus.LISTENING }
+
+        // The invocation does not start a second run; admission refuses and
+        // the user talks via the button (issue #35).
+        sheet.onInvocation()
+        runCurrent()
+        assertEquals(1, transport.sentTexts().count { it.contains("assist_pipeline/run") })
+        assertTrue(sheet.uiState.value.thread.isEmpty())
+        main.cancel()
+        runCurrent()
+    }
+
     /** Runs [block] with both screens on one shared connection (issue #33). */
     private fun runSheetTest(
+        micPermission: () -> Boolean = { true },
         block: suspend TestScope.(factory: FakeTransportFactory, sheet: AssistantViewModel, main: AppViewModel, connection: HaConnection) -> Unit,
     ) = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
@@ -366,6 +481,7 @@ class AssistantViewModelTest {
                 connection = connection,
                 audioInputFactory = { FakeAudioInput() },
                 audioOutputFactory = { FakeAudioOutput() },
+                micPermissionGranted = micPermission,
             )
             block(factory, sheet, main, connection)
         } finally {
