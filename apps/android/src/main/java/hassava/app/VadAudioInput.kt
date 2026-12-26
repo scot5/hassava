@@ -115,8 +115,19 @@ class VadAudioInput(
                         // finger is released. Send the chunk and keep going.
                         send(chunk)
                     }
-                    VadState.Action.NoSpeech ->
-                        throw HaException(HaError.NoSpeechDetected)
+                    VadState.Action.NoSpeech -> {
+                        if (autoEndpointEnabled) {
+                            throw HaException(HaError.NoSpeechDetected)
+                        }
+                        // Push-to-talk mode (issue #38 review): the no-speech
+                        // timeout does not apply — the user may hold the
+                        // button silently for any length before speaking.
+                        // Drop the silent chunk and keep listening; speech
+                        // detection continues on subsequent chunks. The
+                        // release-time check (externalStopRequested &&
+                        // !hasDetectedSpeech) still surfaces NoSpeechDetected
+                        // if the user never spoke.
+                    }
                 }
             }
             // The delegate's flow completed. On an external stop (push-to-talk

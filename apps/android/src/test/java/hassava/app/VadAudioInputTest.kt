@@ -229,6 +229,34 @@ class VadAudioInputTest {
         assertTrue(detector.closed, "detector is closed when stop precedes start")
         assertTrue(delegate.stopped)
     }
+
+    @Test
+    fun noSpeechTimeoutDoesNotFireInPushToTalkMode() = runTest {
+        // Issue #38 review: in push-to-talk mode (autoEndpointEnabled =
+        // false), the 5 s no-speech timeout must not end the run. The user
+        // may hold the button silently for any length before speaking.
+        // 60 chunks of silence (6 s > 5 s timeout) followed by speech must
+        // not throw; the speech is sent when it arrives.
+        val probabilities = List(60) { 0.1f } + List(5) { 0.9f }
+        val detector = FakeVadDetector(probabilities)
+        val delegate = DelayedChunkedAudioInput()
+        val input = VadAudioInput(delegate, detector)
+        input.autoEndpointEnabled = false
+
+        val received = mutableListOf<ByteArray>()
+        val collectJob = async { input.start().collect { received.add(it) } }
+        // Let 6 s of silence through (past the 5 s timeout that would fire
+        // in tap mode), then 0.5 s of speech.
+        advanceTimeBy(6_600)
+        input.stop()
+        collectJob.await()
+
+        // The timeout did not fire: speech after 6 s of silence was
+        // detected and sent (the pre-speech buffer flushed + speech chunks).
+        assertTrue(received.isNotEmpty(), "speech after long silence is sent in push-to-talk mode")
+        assertTrue(delegate.stopped)
+        assertTrue(detector.closed)
+    }
 }
 
 /** Extracts the chunk index (first byte) from each received chunk. */
