@@ -281,6 +281,36 @@ class AssistantViewModelTest {
         runCurrent()
         assertFalse(sheet.uiState.value.waitingForConnection)
         assertEquals(1, transport.sentTexts().count { it.contains("assist_pipeline/run") })
+
+        // While the sheet's run is active the main app is refused (one run
+        // at a time, spec 01).
+        awaitUntil { sheet.uiState.value.status == AssistStatus.LISTENING }
+        assertFalse(main.sendTyped("And the bedroom?"))
+
+        // The reply plays. The waiting slot cleared when the sheet's run
+        // registered, so the main app can interrupt the playback (spec 01:
+        // starting to talk stops playback) — a held slot would refuse even
+        // at SPEAKING now that the slot is checked at every status.
+        val id = runCommandId(transport)
+        transport.serverSends("""{"id":$id,"type":"result","success":true,"result":null}""")
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-sheet","runner_data":{"stt_binary_handler_id":3,"timeout":60}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-start","data":{"engine":"stt.x"},"timestamp":"t"}}""",
+        )
+        runCurrent()
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-end","data":{"stt_output":{"text":"What time is it"}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"intent-end","data":{"intent_output":{"response":{"speech":{"plain":{"speech":"It is noon"}}},"conversation_id":"conv-sheet","continue_conversation":false}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"tts-end","data":{"tts_output":{"url":"/api/tts_proxy/reply.mp3","mime_type":"audio/mpeg"}},"timestamp":"t"}}""",
+        )
+        awaitUntil { sheet.uiState.value.status == AssistStatus.SPEAKING }
+        assertTrue(main.sendTyped("Turn off the lights"))
     }
 
     /** Runs [block] with both screens on one shared connection (issue #33). */

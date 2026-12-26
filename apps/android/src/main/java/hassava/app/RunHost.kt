@@ -142,8 +142,11 @@ class RunHost(
      * refuses while disconnected, listening or processing; refuses when
      * another run holds admission (currentInput or typedRunPending) unless
      * the state says SPEAKING, where a new press interrupts the reply;
-     * refuses while any screen's run waits for the connection (spec 06: at
-     * most one run waits at a time, across both screens).
+     * refuses while any screen's run waits for the connection, at any status
+     * (spec 06: at most one run waits at a time, across both screens). The
+     * status check alone is not enough: on recovery the core publishes Idle
+     * before the waiting run registers and publishes an active status, so
+     * the slot must be checked even then.
      * Returns the client and current status when admitted, null when refused.
      */
     private fun admitRun(): Pair<HaClient, AssistStatus>? {
@@ -158,7 +161,7 @@ class RunHost(
         }
         if (currentInput != null && status != AssistStatus.SPEAKING) return null
         if (typedRunPending) return null
-        if (status == AssistStatus.ERROR && connection.hasWaitingRun()) return null
+        if (connection.hasWaitingRun()) return null
         return Pair(c, status)
     }
 

@@ -37,7 +37,9 @@ of spec 03 later: each reply can carry a card rendered as a thread item.
   one run waits at a time: further submissions while one waits are refused,
   so runs cannot pile up. The waiting slot is shared by the main app and the
   sheet (issue #33, CodeRabbit review of PR #36): while one screen's run
-  waits, the other screen's submissions are refused too.
+  waits, the other screen's submissions are refused too, at any status — on
+  recovery the core publishes Idle before the waiting run registers, and the
+  slot is only released once that run is active or its collector ends.
 - **In-progress messages carry their own Cancel** (issue #30, decision with
   the owner 2026-12-25). A run in progress shows as a pending bubble in the
   thread with an animated "…" and a cancel button on the bubble — there is no
