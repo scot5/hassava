@@ -39,50 +39,26 @@ class VadAudioInput(
 ) : AudioInput {
 
     override fun start(): Flow<ByteArray> = channelFlow {
-        val noSpeechChunks = (noSpeechTimeoutMs + CHUNK_MS - 1) / CHUNK_MS
-        val silenceChunks = (speechEndSilenceMs + CHUNK_MS - 1) / CHUNK_MS
-
-        var chunksSeen = 0L
-        var speechStarted = false
-        var silentChunks = 0L
-        var done = false
-        val preSpeechBuffer = mutableListOf<ByteArray>()
-
+        val state = VadState(
+            detector,
+            speechThreshold,
+            (noSpeechTimeoutMs + CHUNK_MS - 1) / CHUNK_MS,
+            (speechEndSilenceMs + CHUNK_MS - 1) / CHUNK_MS,
+        )
         try {
             delegate.start().collect { chunk ->
-                if (done) return@collect
-                chunksSeen++
-                val probability = detector.process(toSamples(chunk))
-
-                if (probability >= speechThreshold) {
-                    if (!speechStarted) {
-                        // Speech onset: flush the buffered pre-speech chunks
-                        // first so the opening words are not clipped.
-                        speechStarted = true
-                        for (buffered in preSpeechBuffer) send(buffered)
-                        preSpeechBuffer.clear()
-                    }
-                    silentChunks = 0
-                    send(chunk)
-                } else if (speechStarted) {
-                    silentChunks++
-                    if (silentChunks >= silenceChunks) {
+                when (val action = state.process(chunk)) {
+                    is VadState.Action.Send -> action.chunks.forEach { send(it) }
+                    VadState.Action.Buffer -> Unit
+                    VadState.Action.Stop -> {
                         // Sustained silence after speech: stop the delegate,
                         // which completes its flow and thereby this one. The
                         // core then sends the end-of-speech byte.
-                        done = true
                         delegate.stop()
                         return@collect
                     }
-                    send(chunk)
-                } else {
-                    // No speech yet: buffer the chunk; if the timeout
-                    // elapses, surface NoSpeechDetected without having sent
-                    // any audio.
-                    if (chunksSeen >= noSpeechChunks) {
+                    VadState.Action.NoSpeech ->
                         throw HaException(HaError.NoSpeechDetected)
-                    }
-                    preSpeechBuffer.add(chunk)
                 }
             }
         } finally {
@@ -94,6 +70,83 @@ class VadAudioInput(
         delegate.stop()
     }
 
+    private companion object {
+        /** Chunk duration in ms: 100 ms at 16 kHz, 16-bit, mono (3200 bytes). */
+        const val CHUNK_MS = 100L
+    }
+}
+
+/**
+ * The VAD decision state machine of [VadAudioInput] (issue #37). Extracted
+ * from the flow builder to keep its cognitive complexity within the Sonar
+ * limit (kotlin:S3776). Each call to [process] returns the [Action] the flow
+ * builder should take for that chunk.
+ */
+private class VadState(
+    private val detector: VadDetector,
+    private val speechThreshold: Float,
+    private val noSpeechChunks: Long,
+    private val silenceChunks: Long,
+) {
+    private var chunksSeen = 0L
+    private var speechStarted = false
+    private var silentChunks = 0L
+    private val preSpeechBuffer = mutableListOf<ByteArray>()
+
+    /** What the flow builder should do with a processed chunk. */
+    sealed interface Action {
+        /** Send these chunks downstream (speech, or silence after speech). */
+        data class Send(val chunks: List<ByteArray>) : Action
+        /** Buffer the chunk; no speech yet, within the timeout. */
+        data object Buffer : Action
+        /** Stop the delegate; sustained silence after speech. */
+        data object Stop : Action
+        /** Throw NoSpeechDetected; the no-speech timeout elapsed. */
+        data object NoSpeech : Action
+    }
+
+    fun process(chunk: ByteArray): Action {
+        chunksSeen++
+        val probability = detector.process(toSamples(chunk))
+        return when {
+            probability >= speechThreshold -> onSpeech(chunk)
+            speechStarted -> onSilenceAfterSpeech(chunk)
+            else -> onSilenceBeforeSpeech(chunk)
+        }
+    }
+
+    /** Speech detected: flush any buffered pre-speech chunks, then this one. */
+    private fun onSpeech(chunk: ByteArray): Action {
+        val toSend = mutableListOf<ByteArray>()
+        if (!speechStarted) {
+            // Speech onset: flush the buffered pre-speech chunks first so the
+            // opening words are not clipped.
+            speechStarted = true
+            toSend.addAll(preSpeechBuffer)
+            preSpeechBuffer.clear()
+        }
+        silentChunks = 0
+        toSend.add(chunk)
+        return Action.Send(toSend)
+    }
+
+    /** Silence after speech: count it; stop the flow at the silence window. */
+    private fun onSilenceAfterSpeech(chunk: ByteArray): Action {
+        silentChunks++
+        return if (silentChunks >= silenceChunks) {
+            Action.Stop
+        } else {
+            Action.Send(listOf(chunk))
+        }
+    }
+
+    /** Silence before any speech: buffer, or fail at the no-speech timeout. */
+    private fun onSilenceBeforeSpeech(chunk: ByteArray): Action {
+        if (chunksSeen >= noSpeechChunks) return Action.NoSpeech
+        preSpeechBuffer.add(chunk)
+        return Action.Buffer
+    }
+
     /** Converts a little-endian 16-bit PCM chunk to samples. */
     private fun toSamples(chunk: ByteArray): ShortArray {
         val samples = ShortArray(chunk.size / 2)
@@ -103,10 +156,5 @@ class VadAudioInput(
             samples[i] = ((hi shl 8) or lo).toShort()
         }
         return samples
-    }
-
-    private companion object {
-        /** Chunk duration in ms: 100 ms at 16 kHz, 16-bit, mono (3200 bytes). */
-        const val CHUNK_MS = 100L
     }
 }
