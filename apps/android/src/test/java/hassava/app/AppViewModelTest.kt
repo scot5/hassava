@@ -123,7 +123,9 @@ class AppViewModelTest {
             testDetectorClosed = false
             VadAudioInput(FakeAudioInput(), object : VadDetector {
                 override fun process(samples: ShortArray): Float = 0f
-                override fun reset() {}
+                override fun reset() {
+                    // No-op: the fake detector carries no state to reset.
+                }
                 override fun close() { testDetectorClosed = true }
             })
         },
