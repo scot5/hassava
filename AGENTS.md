@@ -58,7 +58,7 @@ Targets are `name` and `serial` entries in `deploy-devices.yaml`, which is gitig
 These come from the specs. Breaking one is a bug.
 
 - **The core has no UI and no direct platform calls.** Platform features go behind the interfaces in spec 01.
-- **Clients hold no Mistral keys and no model-specific code.** Speech and language models run in HA.
+- **Clients hold no Mistral keys and no model-specific code.** Speech and language models run in HA. A small on-device voice-activity detector (VAD, for example Silero) is the one permitted exception: it only decides when speech starts and stops, not what is said (spec 01 § Assist pipeline, issue #37).
 - **No MQTT.** A client has one connection and one login: the HA WebSocket API.
 - **Clients accept a fixed list of commands.** Never run arbitrary shell commands that come from the language model.
 - **Report the real result.** A command returns `Success`, `NeedsUserAction`, `Unsupported` or `Failed`. Never claim success early.

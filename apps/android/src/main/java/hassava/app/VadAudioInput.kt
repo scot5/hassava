@@ -45,15 +45,22 @@ class VadAudioInput(
             (noSpeechTimeoutMs + CHUNK_MS - 1) / CHUNK_MS,
             (speechEndSilenceMs + CHUNK_MS - 1) / CHUNK_MS,
         )
+        // Set when the VAD has ended the run; further chunks from the delegate
+        // are ignored so no audio after the endpoint reaches the core.
+        var done = false
         try {
             delegate.start().collect { chunk ->
+                if (done) return@collect
                 when (val action = state.process(chunk)) {
                     is VadState.Action.Send -> action.chunks.forEach { send(it) }
                     VadState.Action.Buffer -> Unit
                     VadState.Action.Stop -> {
                         // Sustained silence after speech: stop the delegate,
                         // which completes its flow and thereby this one. The
-                        // core then sends the end-of-speech byte.
+                        // core then sends the end-of-speech byte. The done
+                        // flag makes this terminal: a chunk already queued by
+                        // the recorder is never forwarded.
+                        done = true
                         delegate.stop()
                         return@collect
                     }

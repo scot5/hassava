@@ -40,7 +40,7 @@ A voice assistant client for Home Assistant (HA). HA stays the brain: it runs sp
 ### Decisions
 
 - **Kotlin Multiplatform** for the core; **Compose Multiplatform** for phone, tablet and desktop UI; separate Compose UI for Wear OS.
-- **Existing pipeline is reused.** Clients hold no Mistral keys and contain no model-specific code.
+- **Existing pipeline is reused.** Clients hold no Mistral keys and contain no model-specific code. Speech-to-text, language and text-to-speech models run in HA. A small on-device voice-activity detector (VAD, for example Silero) is not a speech or language model: it only decides when speech starts and stops, so the client can end a voice run on silence (spec 01 § Assist pipeline, issue #37). It is the one permitted exception.
 - **A custom HA integration is required.** Tool calls run inside HA, not in the client, so HA needs a component that forwards them to the right device.
 - **No MQTT.** The integration creates the entities, so a client needs one connection and one login, with no broker.
 - **Project name: hassava.** Modules and packages use it, for example `core/` with package `hassava.core`. The license is still open.
@@ -117,7 +117,7 @@ Finish each one before starting the next.
 
 ## Not in scope
 
-- Running speech or language models on the client
+- Running speech-to-text, language or text-to-speech models on the client (a small on-device VAD that only detects speech presence is allowed, see the decision above)
 - Replacing the HA dashboard
 - Accounts or a hosted service
 

@@ -20,8 +20,10 @@ import kotlin.test.assertTrue
  * speech resuming within the silence window does not complete the flow.
  *
  * The detector is a fake returning scripted probabilities; the delegate is
- * a fake emitting 100 ms chunks until stopped. Timing is measured in chunks
- * (100 ms each), so 2 s of silence is 20 chunks and 5 s is 50 chunks.
+ * a fake emitting 100 ms chunks until stopped. Each chunk carries its index
+ * in the first byte so tests can assert order and identity. Timing is
+ * measured in chunks (100 ms each), so 2 s of silence is 20 chunks and 5 s
+ * is 50 chunks.
  */
 class VadAudioInputTest {
 
@@ -37,10 +39,11 @@ class VadAudioInputTest {
         input.start().collect { received.add(it) }
 
         // Speech onset at chunk 0 flushes the (empty) pre-speech buffer;
-        // chunks 0-4 are speech, chunks 5-24 are sent as trailing silence.
+        // chunks 0-4 are speech, chunks 5-23 are sent as trailing silence.
         // Chunk 24 crosses the 20-chunk silence threshold: the wrapper stops
         // the delegate and completes the flow without sending chunk 24.
         assertEquals(24, received.size, "flow completes after 2 s of silence")
+        assertEquals((0 until 24).toList(), received.chunkIndices(), "chunks in order")
         assertTrue(delegate.stopped, "delegate is stopped on silence")
         assertTrue(detector.closed, "detector is closed when the flow ends")
     }
@@ -74,9 +77,10 @@ class VadAudioInputTest {
         input.start().collect { received.add(it) }
 
         // Chunks 0-19 are sent (speech + first silence run + speech again).
-        // Chunks 20-39 are the second silence run; chunk 39 crosses the
+        // Chunks 20-38 are the second silence run; chunk 39 crosses the
         // 20-chunk threshold and is not sent.
         assertEquals(39, received.size, "silence counter resets on speech resume")
+        assertEquals((0 until 39).toList(), received.chunkIndices(), "chunks in order")
         assertTrue(delegate.stopped)
         assertTrue(detector.closed)
     }
@@ -94,8 +98,9 @@ class VadAudioInputTest {
         input.start().collect { received.add(it) }
 
         // 3 buffered + 5 speech + 19 trailing silence (chunk 27 crosses the
-        // 20-chunk threshold and is not sent) = 27 chunks.
+        // 20-chunk threshold and is not sent) = 27 chunks, in order.
         assertEquals(27, received.size)
+        assertEquals((0 until 27).toList(), received.chunkIndices(), "chunks in order")
         assertTrue(delegate.stopped)
     }
 
@@ -109,7 +114,31 @@ class VadAudioInputTest {
 
         assertTrue(delegate.stopped, "stop() delegates to the wrapped input")
     }
+
+    @Test
+    fun silenceStopIsTerminalQueuedSpeechIsNotForwarded() = runTest {
+        // Speech (5), then silence reaching the 20-chunk threshold at chunk
+        // 24, then more speech (chunks 25-29) already queued by the delegate.
+        // The done flag must prevent the queued speech from being forwarded.
+        val probabilities =
+            List(5) { 0.9f } + List(20) { 0.1f } + List(5) { 0.9f }
+        val detector = FakeVadDetector(probabilities)
+        val delegate = FakeChunkedAudioInput()
+        val input = VadAudioInput(delegate, detector)
+
+        val received = mutableListOf<ByteArray>()
+        input.start().collect { received.add(it) }
+
+        // Only chunks 0-23 are sent; the stop at chunk 24 is terminal, so the
+        // queued speech at chunks 25-29 never reaches the core.
+        assertEquals(24, received.size, "no audio after the VAD endpoint")
+        assertEquals((0 until 24).toList(), received.chunkIndices(), "chunks in order")
+        assertTrue(delegate.stopped)
+    }
 }
+
+/** Extracts the chunk index (first byte) from each received chunk. */
+private fun List<ByteArray>.chunkIndices(): List<Int> = map { it[0].toInt() }
 
 /** Fake detector returning scripted probabilities, one per chunk. */
 private class FakeVadDetector(private val script: List<Float>) : VadDetector {
@@ -132,15 +161,18 @@ private class FakeVadDetector(private val script: List<Float>) : VadDetector {
 }
 
 /**
- * Fake microphone emitting 100 ms chunks (3200 bytes of silence) until
- * [stop] is called, then completing the flow.
+ * Fake microphone emitting 100 ms chunks (3200 bytes) until [stop] is
+ * called, then completing the flow. The first byte of each chunk is the
+ * chunk index, so tests can assert order and identity.
  */
 private class FakeChunkedAudioInput : AudioInput {
     var stopped = false
 
     override fun start(): Flow<ByteArray> = flow {
+        var index = 0
         while (!stopped) {
-            emit(ByteArray(3200))
+            emit(ByteArray(3200) { if (it == 0) index.toByte() else 0 })
+            index++
         }
     }
 
