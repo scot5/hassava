@@ -3,7 +3,9 @@
 package hassava.app
 
 import hassava.core.AssistStatus
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -240,13 +242,25 @@ class AppViewModelTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         try {
             val factory = FakeTransportFactory()
-            val vm = AppViewModel(
-                store = FakeStore(),
+            val store = FakeStore()
+            // An independent scope on the test scheduler, like viewModelScope
+            // is independent of the test scope: runTest must not wait for the
+            // connection loop (issue #33).
+            val connectionScope = CoroutineScope(
+                SupervisorJob() + StandardTestDispatcher(testScheduler),
+            )
+            val connection = HaConnection(
+                store = store,
                 transportFactory = { factory },
+                clientInfoProvider = { null },
+                deviceController = null,
+                scope = connectionScope,
+            )
+            val vm = AppViewModel(
+                store = store,
+                connection = connection,
                 audioInputFactory = { FakeAudioInput() },
                 audioOutputFactory = { FakeAudioOutput() },
-                deviceController = null,
-                clientInfoProvider = { null },
             )
             block(factory, vm)
         } finally {

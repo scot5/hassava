@@ -35,7 +35,11 @@ of spec 03 later: each reply can carry a card rendered as a thread item.
 - **Waiting for the connection** (issue #30). A hold-to-talk press accepted
   while the connection is down waits the same way as a typed message. At most
   one run waits at a time: further submissions while one waits are refused,
-  so runs cannot pile up.
+  so runs cannot pile up. The waiting slot is shared by the main app and the
+  sheet (issue #33, CodeRabbit review of PR #36): while one screen's run
+  waits, the other screen's submissions are refused too, at any status — on
+  recovery the core publishes Idle before the waiting run registers, and the
+  slot is only released once that run is active or its collector ends.
 - **In-progress messages carry their own Cancel** (issue #30, decision with
   the owner 2026-12-25). A run in progress shows as a pending bubble in the
   thread with an animated "…" and a cancel button on the bubble — there is no
@@ -79,6 +83,67 @@ of spec 03 later: each reply can carry a card rendered as a thread item.
 - Cards (milestone 5, spec 03) render as thread items; "keep recent cards in
   the conversation history" (spec 03 § Behaviour) means this thread.
 
+## Assistant sheet (Android device assistant)
+
+Added 2026-12-25 (issue #33, decisions with the owner the same day).
+Milestone: before milestone 5 — milestone 4 is deferred and Android
+improvements come first (SPEC.md). Area: `app`.
+
+- **Device assistant.** hassava registers as an Android voice interaction
+  service (`HassavaVoiceInteractionService` plus `HassavaSessionService` in
+  `apps/android/src/main/AndroidManifest.xml`, described in
+  `res/xml/voice_interaction_service.xml`), so the user can pick it under
+  Settings → Default apps → Device assistance app and invoke it with the
+  system assistant gesture (home long-press or corner swipe). The user must
+  select it there; it cannot be the default out of the box.
+- **Partial bottom sheet.** The session (`AssistantSession`) shows a partial
+  bottom sheet over the current app — the bottom 60% of the display — with
+  the chat thread (bubbles and run status, this spec) and a hold-to-talk
+  button. No settings, clear or typed input. The window stays transparent
+  and only the sheet area is touchable (`onComputeInsets`), so the current
+  app stays visible and usable above the sheet.
+- **Dismissing.** Touches above the sheet pass through to the current app,
+  so the sheet carries its own dismiss affordance: the handle at the top is
+  draggable — dragging the sheet down past a threshold (120 dp) dismisses
+  the session, below it the sheet springs back. The sheet cannot be dragged
+  up over the current app.
+- **Hiding counts as closing.** Back or Home hides the session without
+  destroying it (`VoiceInteractionSession`'s default back behavior calls
+  `hide`, not `finish`). Hiding retracts the session's own run, deletes its
+  thread and releases its hold on the shared connection, so a hidden session
+  never dispatches a command; the next invocation starts a fresh thread
+  (owner decision 2026-12-25, CodeRabbit review of PR #36).
+- **Insecure transport warning.** A saved `ws://` profile (local addresses
+  only, spec 01) shows its cleartext warning on the sheet as on the main
+  screen: the sheet must not authenticate over cleartext without the
+  warning ever being shown (CodeRabbit review of PR #36).
+- **Own session thread.** The sheet hosts its own session-only thread
+  (`AssistantViewModel` with its own `ChatThread` and `RunHost`), separate
+  from the main app's thread, with its own HA `conversation_id` (owner
+  decision 2026-12-25). It is deleted when the session ends.
+- **One shared connection.** The main app and the sheet share the single
+  process-wide HA connection (`HaConnection`, spec 01: one connection, one
+  login; spec 02: one registration), so a command from HA is received and
+  executed once. The connection is reference counted: it starts when the
+  first screen opens and stops when the last one closes. A settings change
+  replaces the client and every screen starts a fresh thread. Starting a run
+  from one screen retires the other screen's active run (spec 01: one run at
+  a time); a closing screen retracts only its own run. Clear and Cancel
+  retract only the screen's own run too: runs carry their screen's owner
+  token and the core retires by that token (spec 01, CodeRabbit review of
+  PR #36).
+- **Not configured.** If no HA URL and token are stored, the sheet shows a
+  warning and an action that opens the main app. If the microphone permission
+  is missing, the sheet says so and offers the same action; the main app
+  requests the permission on its own hold-to-talk press.
+- **Follow-up.** Starting to listen immediately on invocation is split off
+  (issue #35); the sheet ships with the hold-to-talk button (owner decision
+  2026-12-25).
+- **Android 12+.** On Android 11 and earlier the platform requires a
+  `RecognitionService` component in the voice interaction service
+  description, which hassava does not provide; the assistant sheet targets
+  Android 12 and later.
+
 ## Acceptance criteria
 
 - [ ] Spoken and typed messages both appear in the thread with their replies
@@ -86,3 +151,5 @@ of spec 03 later: each reply can carry a card rendered as a thread item.
 - [ ] The clear button empties the thread and the next message starts a fresh conversation
 - [ ] The hold button does not move while a gesture is in progress
 - [ ] Typed input works as an alternative to hold-to-talk
+- [ ] The assistant sheet opens over the current app with its own session thread and hold-to-talk (on device)
+- [ ] The sheet's thread and conversation id stay separate from the main app's thread
