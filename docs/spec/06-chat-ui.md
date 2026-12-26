@@ -185,6 +185,19 @@ improvements come first (SPEC.md). Area: `app`.
   after a reply — listen again automatically for follow-up questions or
   fall back to the button — is still open (owner decision pending, split
   off from issue #35).
+- **Microphone while floating.** The sheet floats over other apps, where
+  Android no longer counts hassava as in-use: with a while-in-use
+  microphone grant the system then rejects microphone access and the
+  recorder receives silence, which the VAD reports as "No speech detected"
+  (found on device 2026-12-26, Galaxy Tab SM-X620, Android 17 — the main
+  app recorded fine, the sheet did not; app ops showed the rejection at
+  each invocation). While the session is shown, `HassavaSessionService`
+  therefore promotes itself to a microphone foreground service
+  (`foregroundServiceType="microphone"`), which permits microphone access
+  from the background; the promotion stops when the sheet hides or the
+  session ends, so the microphone capability exists only while the sheet
+  is visible. The foreground service shows an ongoing notification while
+  the sheet is open.
 - **Android 12+.** On Android 11 and earlier the platform requires a
   `RecognitionService` component in the voice interaction service
   description, which hassava does not provide; the assistant sheet targets
@@ -199,4 +212,5 @@ improvements come first (SPEC.md). Area: `app`.
 - [ ] Typed input works as an alternative to hold-to-talk
 - [ ] The assistant sheet opens over the current app with its own session thread and hold-to-talk (on device)
 - [ ] The assistant sheet starts listening immediately when invoked with the system assistant gesture (on device)
+- [ ] The assistant sheet records speech while floating over another app (on device)
 - [ ] The sheet's thread and conversation id stay separate from the main app's thread
