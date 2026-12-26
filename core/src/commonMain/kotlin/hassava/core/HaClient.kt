@@ -391,42 +391,59 @@ class HaClient(
         scope.launch {
             // Retire the runs first: their loops stop at the currency check,
             // so a queued tts-end cannot start playback after this returns.
-            val (ids, audio, resetState) = mutex.withLock {
-                val ids = activeRuns.entries
-                    .filter { owner == null || it.value === owner }
-                    .map { it.key }
-                val current = currentRunId
-                val retiredCurrent = current != null && current in ids
-                // The shared audio belongs to the current run; stop it only
-                // when this call retires that run.
-                val a = if (retiredCurrent) activeAudio else null
-                for (id in ids) {
-                    activeRuns.remove(id)
-                }
-                if (retiredCurrent) {
-                    activeAudio = null
-                    currentRunId = null
-                }
-                Triple(ids, a, retiredCurrent || current == null)
-            }
+            val retired = retireRuns(owner)
             // Cancelling stops both recording and playback (spec 01).
-            audio?.input?.stop()
-            audio?.output?.stop()
-            for (id in ids) {
-                unsubscribe(id)
-                mutex.withLock { pending[id] }?.close()
-            }
-            if (resetState) {
-                updateStateLocked {
-                    if (it.status == AssistStatus.PROCESSING ||
-                        it.status == AssistStatus.LISTENING ||
-                        it.status == AssistStatus.SPEAKING
-                    ) {
-                        it.copy(status = AssistStatus.IDLE)
-                    } else {
-                        it
-                    }
-                }
+            retired.audio?.input?.stop()
+            retired.audio?.output?.stop()
+            unsubscribeRetired(retired.ids)
+            if (retired.resetState) resetRunState()
+        }
+    }
+
+    /**
+     * Retires the runs [owner] started (null: every active run) under the
+     * mutex and returns what was retired. The shared audio belongs to the
+     * current run, so it is returned only when that run is among the retired;
+     * the state resets when the current run was retired or no run is current
+     * any more — a collector cancelled just before can already have
+     * deregistered its run and left the status active.
+     */
+    private suspend fun retireRuns(owner: Any?): RetiredRuns = mutex.withLock {
+        val ids = mutableListOf<Int>()
+        for ((id, runOwner) in activeRuns) {
+            if (owner == null || runOwner === owner) ids.add(id)
+        }
+        val current = currentRunId
+        val retiredCurrent = current != null && current in ids
+        val audio = if (retiredCurrent) activeAudio else null
+        for (id in ids) {
+            activeRuns.remove(id)
+        }
+        if (retiredCurrent) {
+            activeAudio = null
+            currentRunId = null
+        }
+        RetiredRuns(ids, audio, retiredCurrent || current == null)
+    }
+
+    /** Unsubscribes each retired run and closes its message channel. */
+    private suspend fun unsubscribeRetired(ids: List<Int>) {
+        for (id in ids) {
+            unsubscribe(id)
+            mutex.withLock { pending[id] }?.close()
+        }
+    }
+
+    /** Returns the shared state to Idle when a run was active (spec 01). */
+    private suspend fun resetRunState() {
+        updateStateLocked {
+            if (it.status == AssistStatus.PROCESSING ||
+                it.status == AssistStatus.LISTENING ||
+                it.status == AssistStatus.SPEAKING
+            ) {
+                it.copy(status = AssistStatus.IDLE)
+            } else {
+                it
             }
         }
     }
@@ -1053,6 +1070,11 @@ private const val SAMPLE_RATE = 16000
 
 /** The audio endpoints of the active voice run, so cancel and stop can reach them. */
 private class ActiveAudio(val input: AudioInput, val output: AudioOutput)
+
+/** What [HaClient.cancelActiveRun] retired: the run ids, the current run's
+ * audio to stop (null when the current run was not retired), and whether the
+ * shared state returns to Idle. */
+private class RetiredRuns(val ids: List<Int>, val audio: ActiveAudio?, val resetState: Boolean)
 
 /**
  * Tracks the stt-start gate of a voice run: audio may flow once HA has sent
