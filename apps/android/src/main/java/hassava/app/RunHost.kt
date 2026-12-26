@@ -8,6 +8,7 @@ import hassava.core.HaException
 import hassava.core.PipelineEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -32,6 +33,7 @@ class RunHost(
     private val scope: CoroutineScope,
 ) {
     private val _waitingForConnection = MutableStateFlow(false)
+    private val _tapModeActive = MutableStateFlow(false)
 
     /**
      * This screen's owner token, passed to every run so the core can retract
@@ -46,6 +48,14 @@ class RunHost(
      * cancelActiveRun cannot retract it (issue #30).
      */
     val waitingForConnection: StateFlow<Boolean> = _waitingForConnection.asStateFlow()
+
+    /**
+     * True while a voice run is active in tap mode: the run started but
+     * [stopTalking] has not been called, so the on-device VAD (issue #37)
+     * decides when speech ends. The hold button shows this state and a
+     * second tap cancels the run (issue #38).
+     */
+    val tapModeActive: StateFlow<Boolean> = _tapModeActive.asStateFlow()
 
     /**
      * The microphone of the run currently accepted from the hold gesture, or
@@ -111,6 +121,7 @@ class RunHost(
         // is marked, so an old reply cannot offer a control that cancels a
         // newer run (issue #30).
         scope.launch {
+            var previousStatus: AssistStatus? = null
             connection.state.collect { state ->
                 if (state.status == AssistStatus.LISTENING ||
                     state.status == AssistStatus.PROCESSING ||
@@ -118,6 +129,17 @@ class RunHost(
                 ) {
                     clearWaiting()
                 }
+                // Tap mode ends when the run leaves LISTENING: the VAD sent
+                // the end-of-speech byte and the core moved to PROCESSING.
+                // From then on a new press interrupts the reply instead of
+                // toggle-cancelling (issue #38 review; spec 06: starting to
+                // talk while a reply plays stops playback).
+                if (previousStatus == AssistStatus.LISTENING &&
+                    state.status != AssistStatus.LISTENING
+                ) {
+                    _tapModeActive.value = false
+                }
+                previousStatus = state.status
                 chatThread.setReplyPlaying(
                     activeReplyId,
                     state.status == AssistStatus.SPEAKING,
@@ -197,11 +219,16 @@ class RunHost(
         // (issue #30). Marked before the launch so a collector that ends
         // immediately still clears the flag in its finally.
         if (status == AssistStatus.ERROR) markWaiting(token)
+        // Tap mode is active from the start: the finger may be released
+        // before the hold threshold, leaving the VAD to end the run
+        // (issue #38). stopTalking (push-to-talk release) or the collector
+        // ending clears it.
+        _tapModeActive.value = true
         voiceRunJob = scope.launch {
             try {
                 c.runVoice(input, audioOutputFactory(), chatThread.conversationId, owner = runOwner)
                     .collect { event ->
-                        if (generation == threadGeneration) handleRunEvent(event, bubbleId)
+                        if (generation == threadGeneration) handleRunEvent(event, bubbleId, typed = false)
                     }
             } catch (e: HaException) {
                 // Expected connection failures (for example login expired);
@@ -212,7 +239,19 @@ class RunHost(
                 // event still loses its cancel button. Scoped to this run's
                 // own bubble, so a retiring run cannot touch a newer run's.
                 finishBubble(bubbleId)
-                if (currentInput === input) currentInput = null
+                // The core's runVoice calls audioInput.stop() in its own
+                // finally, but awaitConnected() sits before that try: a run
+                // cancelled while waiting for the connection never reaches
+                // it (issue #38 review). Stop the input here as a backstop;
+                // stop() is idempotent, so a double call is safe.
+                input.stop()
+                if (currentInput === input) {
+                    currentInput = null
+                    // Only the owning run clears the tap-mode flag, so a
+                    // retiring collector cannot clear a replacement run's
+                    // state (issue #38 review).
+                    _tapModeActive.value = false
+                }
                 if (waitingRunToken === token) clearWaiting()
             }
         }
@@ -220,7 +259,21 @@ class RunHost(
     }
 
     fun stopTalking() {
+        // Push-to-talk release: the finger was held past the threshold, so
+        // stop the audio input and leave tap mode (issue #38).
+        _tapModeActive.value = false
         currentInput?.stop()
+    }
+
+    /**
+     * The hold gesture crossed the threshold and converted to push-to-talk
+     * (issue #38). Disable the VAD's automatic silence endpointing on the
+     * current input so recording continues until release, as before issue
+     * #38; speech detection stays active for the release-time
+     * NoSpeechDetected check (spec 06).
+     */
+    fun onHoldThresholdCrossed() {
+        (currentInput as? VadAudioInput)?.autoEndpointEnabled = false
     }
 
     /**
@@ -252,7 +305,7 @@ class RunHost(
         typedRunJob = scope.launch {
             try {
                 c.runTyped(trimmed, chatThread.conversationId, owner = runOwner).collect { event ->
-                    if (generation == threadGeneration) handleRunEvent(event, bubbleId)
+                    if (generation == threadGeneration) handleRunEvent(event, bubbleId, typed = true)
                 }
             } catch (e: HaException) {
                 if (generation == threadGeneration) chatThread.appendError(e.error.toString())
@@ -293,6 +346,7 @@ class RunHost(
         voiceRunJob?.cancel()
         typedRunJob?.cancel()
         clearWaiting()
+        _tapModeActive.value = false
         chatThread.clear()
     }
 
@@ -308,11 +362,13 @@ class RunHost(
     fun cancel() {
         activeBubbleId?.let { chatThread.removeUserMessage(it) }
         activeBubbleId = null
+        activeReplyId?.let { chatThread.removePendingReply(it) }
         activeReplyId = null
         chatThread.setReplyPlaying(null, false)
         voiceRunJob?.cancel()
         typedRunJob?.cancel()
         clearWaiting()
+        _tapModeActive.value = false
         // Scoped to this screen's owner token (issue #33).
         connection.currentClient()?.cancelActiveRun(runOwner)
     }
@@ -346,11 +402,14 @@ class RunHost(
     /** Ends the bubble of the run behind [bubbleId]: the cancel button goes
     * away, the message stays. Clears [activeBubbleId] and [activeReplyId]
     * only when they still point at this run, so a retiring run cannot
-    * finish a newer run's bubbles (issue #30). */
+    * finish a newer run's bubbles (issue #30). A pending assistant reply
+    * that never received its text is removed, so no empty loading bubble
+    * is left behind (issue #38 follow-up). */
     private fun finishBubble(bubbleId: Long) {
         chatThread.finishUserMessage(bubbleId)
         if (activeBubbleId == bubbleId) {
             activeBubbleId = null
+            activeReplyId?.let { chatThread.removePendingReply(it) }
             activeReplyId = null
             chatThread.setReplyPlaying(null, false)
         }
@@ -363,21 +422,58 @@ class RunHost(
      * messages are appended by [sendTyped] directly; [IntentStarted] is not
      * double-counted because typed runs append on send. [bubbleId] is the
      * receiving run's own bubble, captured at launch (issue #30).
+     *
+     * The busy animation stops once the message is sent (issue #38
+     * follow-up): for voice when the transcript arrives, for typed when HA
+     * accepts the run ([RunStarted]). The cancel button stays until the run
+     * ends.
      */
-    private fun handleRunEvent(event: PipelineEvent, bubbleId: Long) {
+    private fun handleRunEvent(event: PipelineEvent, bubbleId: Long, typed: Boolean) {
         when (event) {
-            is PipelineEvent.RunStarted -> chatThread.setConversationId(event.conversationId)
-            is PipelineEvent.TranscriptReceived ->
+            is PipelineEvent.RunStarted -> {
+                chatThread.setConversationId(event.conversationId)
+                // Typed: HA accepted the run, the message is sent. The
+                // assistant's loading indicator appears in the thread
+                // (issue #38 follow-up).
+                if (typed) {
+                    chatThread.markUserMessageSent(bubbleId)
+                    activeReplyId = chatThread.appendPendingReply()
+                }
+            }
+            is PipelineEvent.TranscriptReceived -> {
                 chatThread.setUserMessageText(bubbleId, event.text)
+                // Voice: the transcript arrived, the message is sent. The
+                // assistant's loading indicator appears in the thread
+                // (issue #38 follow-up).
+                chatThread.markUserMessageSent(bubbleId)
+                activeReplyId = chatThread.appendPendingReply()
+            }
             is PipelineEvent.ReplyReceived -> {
+                // Fill in the pending reply's text: the loading indicator
+                // stops and the reply shows (issue #38 follow-up). Falls
+                // back to appending when no pending reply exists (for
+                // example a voice run whose transcript never arrived).
+                val replyId = activeReplyId
+                if (replyId != null) {
+                    chatThread.setReplyText(replyId, event.text, event.conversationId)
+                } else {
+                    activeReplyId = chatThread.appendReply(event.text, event.conversationId)
+                }
                 // The pending bubble keeps its cancel control through TTS
                 // preparation (status stays PROCESSING until tts-end sets
                 // SPEAKING); RunFinished or the collector's finally ends it.
-                activeReplyId = chatThread.appendReply(event.text, event.conversationId)
             }
             is PipelineEvent.Failed -> {
                 finishBubble(bubbleId)
-                chatThread.appendError(event.message)
+                // "No speech detected" from the on-device VAD (issue #38)
+                // is transient: the user just talks again, so the error
+                // dismisses itself after a few seconds. All other errors
+                // stay in the thread.
+                if (event.code == NO_SPEECH_ERROR_CODE) {
+                    appendAutoDismissError(event.message)
+                } else {
+                    chatThread.appendError(event.message)
+                }
             }
             is PipelineEvent.ConnectionLost -> {
                 finishBubble(bubbleId)
@@ -386,5 +482,28 @@ class RunHost(
             is PipelineEvent.RunFinished -> finishBubble(bubbleId)
             else -> Unit
         }
+    }
+
+    /**
+     * Appends a transient error that dismisses itself after
+     * [NO_SPEECH_ERROR_DISMISS_MS] (issue #38): "No speech detected" from
+     * the on-device VAD is informational — the user just talks again — so
+     * it must not linger in the thread. The removal is scoped to the
+     * error's own id, so a cleared thread or a newer error is untouched.
+     */
+    private fun appendAutoDismissError(text: String) {
+        val errorId = chatThread.appendError(text)
+        scope.launch {
+            delay(NO_SPEECH_ERROR_DISMISS_MS)
+            chatThread.removeError(errorId)
+        }
+    }
+
+    private companion object {
+        /** How long a "No speech detected" error stays in the thread (issue #38). */
+        const val NO_SPEECH_ERROR_DISMISS_MS = 5000L
+
+        /** The PipelineEvent.Failed code the core uses for NoSpeechDetected. */
+        const val NO_SPEECH_ERROR_CODE = "no-speech-detected"
     }
 }

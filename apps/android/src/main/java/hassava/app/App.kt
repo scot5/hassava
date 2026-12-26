@@ -209,7 +209,7 @@ private fun TalkScreen(
                 }
             }
             HoldToTalkButton(
-                label = statusText(state.status, "Hold to talk"),
+                label = statusText(state.status, "Hold to talk", state.tapModeActive),
                 onPress = {
                     if (ContextCompat.checkSelfPermission(
                             context,
@@ -226,6 +226,9 @@ private fun TalkScreen(
                     }
                 },
                 onRelease = viewModel::stopTalking,
+                onTapCancel = viewModel::cancel,
+                onHoldThresholdCrossed = viewModel::onHoldThresholdCrossed,
+                tapModeActive = state.tapModeActive,
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 8.dp),

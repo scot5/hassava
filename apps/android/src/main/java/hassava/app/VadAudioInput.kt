@@ -16,6 +16,10 @@ import kotlinx.coroutines.flow.channelFlow
  * - No speech started within [noSpeechTimeoutMs]: the wrapper throws
  *   [HaException] with [HaError.NoSpeechDetected]; the core surfaces it as
  *   the run's error. No audio chunks are sent in this case.
+ * - [stop] called externally (push-to-talk release, issue #38) before any
+ *   speech was detected: the wrapper throws [HaException] with
+ *   [HaError.NoSpeechDetected] after the delegate's flow completes, so
+ *   silence is never sent to HA.
  *
  * Chunks emitted before speech starts are buffered (up to the no-speech
  * timeout) and sent once speech is detected, so the opening words are not
@@ -38,7 +42,48 @@ class VadAudioInput(
     private val noSpeechTimeoutMs: Long = 5000,
 ) : AudioInput {
 
+    /**
+     * Set by [stop] when called externally (push-to-talk release, issue
+     * #38). After the delegate's flow completes, an external stop with no
+     * speech detected surfaces [HaError.NoSpeechDetected] locally instead
+     * of sending silence to HA. @Volatile because [stop] runs on the
+     * caller's thread while the flow collects on another.
+     */
+    @Volatile
+    private var externalStopRequested = false
+
+    /**
+     * True in tap mode (issue #38): the VAD ends the run after
+     * [speechEndSilenceMs] of silence following speech. Set to false when
+     * the hold gesture crosses the threshold and converts to push-to-talk:
+     * recording then continues until release, as before issue #38, while
+     * speech detection stays active for the release-time NoSpeechDetected
+     * check. @Volatile because it is set from the UI thread while the flow
+     * collects on another.
+     */
+    @Volatile
+    var autoEndpointEnabled: Boolean = true
+
+    /** True once [start] has been called and the flow is collecting. */
+    @Volatile
+    private var flowStarted = false
+
+    private val closeLock = Any()
+    private var detectorClosed = false
+
+    /** Closes the detector exactly once, from either [start]'s finally or
+     * [stop] when the flow never started (issue #38 review). */
+    private fun closeDetector() {
+        synchronized(closeLock) {
+            if (!detectorClosed) {
+                detectorClosed = true
+                detector.close()
+            }
+        }
+    }
+
     override fun start(): Flow<ByteArray> = channelFlow {
+        flowStarted = true
         val state = VadState(
             detector,
             speechThreshold,
@@ -51,15 +96,15 @@ class VadAudioInput(
         try {
             delegate.start().collect { chunk ->
                 if (done) return@collect
-                when (val action = state.process(chunk)) {
+                when (val action = state.process(chunk, autoEndpointEnabled)) {
                     is VadState.Action.Send -> action.chunks.forEach { send(it) }
                     VadState.Action.Buffer -> Unit
                     VadState.Action.Stop -> {
-                        // Sustained silence after speech: stop the delegate,
-                        // which completes its flow and thereby this one. The
-                        // core then sends the end-of-speech byte. The done
-                        // flag makes this terminal: a chunk already queued by
-                        // the recorder is never forwarded.
+                        // Sustained silence after speech in tap mode: stop the
+                        // delegate, which completes its flow and thereby this
+                        // one. The core then sends the end-of-speech byte. The
+                        // done flag makes this terminal: a chunk already queued
+                        // by the recorder is never forwarded.
                         done = true
                         delegate.stop()
                         return@collect
@@ -68,13 +113,28 @@ class VadAudioInput(
                         throw HaException(HaError.NoSpeechDetected)
                 }
             }
+            // The delegate's flow completed. On an external stop (push-to-talk
+            // release) with no speech detected, surface NoSpeechDetected
+            // locally rather than sending silence to HA (issue #38). The
+            // VAD's own auto-stop (silence after speech) and no-speech
+            // timeout never reach this check: auto-stop had speech, and the
+            // timeout already threw inside the collect loop.
+            if (externalStopRequested && !state.hasDetectedSpeech) {
+                throw HaException(HaError.NoSpeechDetected)
+            }
         } finally {
-            detector.close()
+            closeDetector()
         }
     }
 
     override fun stop() {
+        externalStopRequested = true
         delegate.stop()
+        // The core calls [stop] in runVoice's finally even when cancellation
+        // arrived before stt-start, so [start] never ran and its finally
+        // never closes the detector (issue #38 review). Close it here when
+        // the flow never started; when it did, start's finally handles it.
+        if (!flowStarted) closeDetector()
     }
 
     private companion object {
@@ -100,6 +160,9 @@ private class VadState(
     private var silentChunks = 0L
     private val preSpeechBuffer = mutableListOf<ByteArray>()
 
+    /** True once speech has been detected (issue #38: external stop check). */
+    val hasDetectedSpeech: Boolean get() = speechStarted
+
     /** What the flow builder should do with a processed chunk. */
     sealed interface Action {
         /** Send these chunks downstream (speech, or silence after speech). */
@@ -112,13 +175,13 @@ private class VadState(
         data object NoSpeech : Action
     }
 
-    fun process(chunk: ByteArray): Action {
+    fun process(chunk: ByteArray, autoEndpointEnabled: Boolean): Action {
         chunksSeen++
         val probability = detector.process(toSamples(chunk))
         return when {
             probability >= speechThreshold -> onSpeech(chunk)
-            speechStarted -> onSilenceAfterSpeech(chunk)
-            else -> onSilenceBeforeSpeech(chunk)
+            speechStarted -> onSilenceAfterSpeech(chunk, autoEndpointEnabled)
+            else -> onSilenceBeforeSpeech(chunk, autoEndpointEnabled)
         }
     }
 
@@ -137,19 +200,26 @@ private class VadState(
         return Action.Send(toSend)
     }
 
-    /** Silence after speech: count it; stop the flow at the silence window. */
-    private fun onSilenceAfterSpeech(chunk: ByteArray): Action {
+    /** Silence after speech: count it; stop at the silence window in tap
+     * mode, keep sending in push-to-talk mode (issue #38). */
+    private fun onSilenceAfterSpeech(chunk: ByteArray, autoEndpointEnabled: Boolean): Action {
         silentChunks++
-        return if (silentChunks >= silenceChunks) {
+        return if (autoEndpointEnabled && silentChunks >= silenceChunks) {
             Action.Stop
         } else {
             Action.Send(listOf(chunk))
         }
     }
 
-    /** Silence before any speech: buffer, or fail at the no-speech timeout. */
-    private fun onSilenceBeforeSpeech(chunk: ByteArray): Action {
-        if (chunksSeen >= noSpeechChunks) return Action.NoSpeech
+    /** Silence before any speech: buffer, or fail at the no-speech timeout
+     * in tap mode. In push-to-talk mode (issue #38 review) the timeout does
+     * not apply; the buffer is capped at the timeout window and further
+     * silent chunks are dropped, so the opening words are not clipped when
+     * speech finally starts. */
+    private fun onSilenceBeforeSpeech(chunk: ByteArray, autoEndpointEnabled: Boolean): Action {
+        if (chunksSeen >= noSpeechChunks) {
+            return if (autoEndpointEnabled) Action.NoSpeech else Action.Buffer
+        }
         preSpeechBuffer.add(chunk)
         return Action.Buffer
     }

@@ -196,7 +196,7 @@ internal fun AssistantSheet(
                     }
                 }
                 HoldToTalkButton(
-                    label = statusText(state.status, "Hold to talk"),
+                    label = statusText(state.status, "Hold to talk", state.tapModeActive),
                     onPress = {
                         if (ContextCompat.checkSelfPermission(
                                 context,
@@ -211,6 +211,9 @@ internal fun AssistantSheet(
                         }
                     },
                     onRelease = viewModel::stopTalking,
+                    onTapCancel = viewModel::cancel,
+                    onHoldThresholdCrossed = viewModel::onHoldThresholdCrossed,
+                    tapModeActive = state.tapModeActive,
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(vertical = 8.dp),

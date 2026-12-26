@@ -5,8 +5,11 @@ package hassava.app
 import hassava.core.AudioInput
 import hassava.core.HaError
 import hassava.core.HaException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
@@ -116,6 +119,51 @@ class VadAudioInputTest {
     }
 
     @Test
+    fun externalStopWithoutSpeechSurfacesNoSpeechDetected() = runTest {
+        // Push-to-talk release before any speech: the VAD caught no speech,
+        // so the wrapper throws NoSpeechDetected instead of sending silence
+        // to HA (issue #38).
+        val detector = FakeVadDetector(List(100) { 0.1f })
+        val delegate = DelayedChunkedAudioInput()
+        val input = VadAudioInput(delegate, detector)
+
+        val error = async {
+            assertFailsWith<HaException> {
+                input.start().collect { }
+            }
+        }
+        // Let a few silent chunks through, then release the finger.
+        advanceTimeBy(350)
+        input.stop()
+
+        val exception = error.await()
+        assertEquals(HaError.NoSpeechDetected, exception.error)
+        assertTrue(delegate.stopped)
+    }
+
+    @Test
+    fun externalStopAfterSpeechCompletesNormally() = runTest {
+        // Push-to-talk release after speech was detected: the flow completes
+        // normally (the core sends the end-of-speech byte), no error.
+        val detector = FakeVadDetector(List(5) { 0.9f } + List(100) { 0.1f })
+        val delegate = DelayedChunkedAudioInput()
+        val input = VadAudioInput(delegate, detector)
+
+        val received = mutableListOf<ByteArray>()
+        val collectJob = async {
+            input.start().collect { received.add(it) }
+        }
+        // Let the speech chunks through (5 chunks at 100ms each = 500ms),
+        // then release the finger.
+        advanceTimeBy(550)
+        input.stop()
+        collectJob.await()
+
+        assertTrue(received.isNotEmpty(), "speech chunks were sent")
+        assertTrue(delegate.stopped)
+    }
+
+    @Test
     fun silenceStopIsTerminalQueuedSpeechIsNotForwarded() = runTest {
         // Speech (5), then silence reaching the 20-chunk threshold at chunk
         // 24, then more speech (chunks 25-29) already buffered by the
@@ -138,6 +186,76 @@ class VadAudioInputTest {
         assertEquals(24, received.size, "no audio after the VAD endpoint")
         assertEquals((0 until 24).toList(), received.chunkIndices(), "chunks in order")
         assertTrue(delegate.stopped)
+    }
+
+    @Test
+    fun autoEndpointDisabledKeepsRecordingThroughSilence() = runTest {
+        // Push-to-talk mode (issue #38 review): the gesture crossed the hold
+        // threshold, so automatic silence endpointing is disabled. Speech
+        // followed by silence must not end the run; recording continues
+        // until stop() is called.
+        val probabilities = List(5) { 0.9f } + List(30) { 0.1f }
+        val detector = FakeVadDetector(probabilities)
+        val delegate = DelayedChunkedAudioInput()
+        val input = VadAudioInput(delegate, detector)
+        input.autoEndpointEnabled = false
+
+        val received = mutableListOf<ByteArray>()
+        val collectJob = async { input.start().collect { received.add(it) } }
+        // Let speech (5 chunks) and 25 chunks of silence through: 30 chunks
+        // at 100 ms each = 3 s, well past the 2 s silence window that would
+        // normally end the run.
+        advanceTimeBy(3_100)
+        input.stop()
+        collectJob.await()
+
+        assertTrue(received.size >= 30, "silence does not end the run in push-to-talk mode")
+        assertTrue(delegate.stopped)
+        assertTrue(detector.closed, "detector is closed after stop")
+    }
+
+    @Test
+    fun stopBeforeStartClosesDetector() = runTest {
+        // Issue #38 review: the core calls stop() in runVoice's finally even
+        // when cancellation arrived before stt-start, so start() never ran.
+        // The detector must still be closed to avoid leaking the TFLite
+        // interpreter.
+        val detector = FakeVadDetector(List(10) { 0.1f })
+        val delegate = FakeChunkedAudioInput()
+        val input = VadAudioInput(delegate, detector)
+
+        input.stop()
+
+        assertTrue(detector.closed, "detector is closed when stop precedes start")
+        assertTrue(delegate.stopped)
+    }
+
+    @Test
+    fun noSpeechTimeoutDoesNotFireInPushToTalkMode() = runTest {
+        // Issue #38 review: in push-to-talk mode (autoEndpointEnabled =
+        // false), the 5 s no-speech timeout must not end the run. The user
+        // may hold the button silently for any length before speaking.
+        // 60 chunks of silence (6 s > 5 s timeout) followed by speech must
+        // not throw; the speech is sent when it arrives.
+        val probabilities = List(60) { 0.1f } + List(5) { 0.9f }
+        val detector = FakeVadDetector(probabilities)
+        val delegate = DelayedChunkedAudioInput()
+        val input = VadAudioInput(delegate, detector)
+        input.autoEndpointEnabled = false
+
+        val received = mutableListOf<ByteArray>()
+        val collectJob = async { input.start().collect { received.add(it) } }
+        // Let 6 s of silence through (past the 5 s timeout that would fire
+        // in tap mode), then 0.5 s of speech.
+        advanceTimeBy(6_600)
+        input.stop()
+        collectJob.await()
+
+        // The timeout did not fire: speech after 6 s of silence was
+        // detected and sent (the pre-speech buffer flushed + speech chunks).
+        assertTrue(received.isNotEmpty(), "speech after long silence is sent in push-to-talk mode")
+        assertTrue(delegate.stopped)
+        assertTrue(detector.closed)
     }
 }
 
@@ -177,6 +295,29 @@ private class FakeChunkedAudioInput : AudioInput {
         while (!stopped) {
             emit(ByteArray(3200) { if (it == 0) index.toByte() else 0 })
             index++
+        }
+    }
+
+    override fun stop() {
+        stopped = true
+    }
+}
+
+/**
+ * Fake microphone that delays 100 ms between chunks, so tests can call
+ * [stop] from outside while the flow is actively collecting (issue #38:
+ * external stop during push-to-talk). The first byte of each chunk is the
+ * chunk index.
+ */
+private class DelayedChunkedAudioInput : AudioInput {
+    var stopped = false
+
+    override fun start(): Flow<ByteArray> = flow {
+        var index = 0
+        while (!stopped) {
+            emit(ByteArray(3200) { if (it == 0) index.toByte() else 0 })
+            index++
+            delay(100)
         }
     }
 

@@ -39,6 +39,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * The chat thread list (spec 06), shared by the main app and the assistant
@@ -75,9 +76,13 @@ internal fun ThreadList(
 }
 
 /** One chat bubble in the thread (spec 06). Cards join this in milestone 5.
- * A pending user bubble shows the busy animation and a cancel button;
- * cancelling removes the bubble (issue #30). A playing reply bubble offers
- * a stop button (spec 01: cancel works from every active state). */
+ * A pending user bubble shows a cancel button; cancelling removes the bubble
+ * (issue #30). The busy animation shows only while the message is still
+ * being recorded or transmitted ([pending] && ![sent]); once the message is
+ * sent — transcript arrived (voice) or HA accepted the run (typed) — the
+ * animation stops and the cancel button stays until the run ends (issue #38
+ * follow-up). A playing reply bubble offers a stop button (spec 01: cancel
+ * works from every active state). */
 @Composable
 internal fun ThreadItemBubble(item: ThreadItem, onCancel: () -> Unit) {
     when (item) {
@@ -98,7 +103,8 @@ internal fun ThreadItemBubble(item: ThreadItem, onCancel: () -> Unit) {
                     // The busy animation sits left of the message, vertically
                     // centered; a voice placeholder has no text yet, so the
                     // animation is its content until the transcript fills in.
-                    if (item.pending) {
+                    // It stops once the message is sent (issue #38 follow-up).
+                    if (item.pending && !item.sent) {
                         BusyDots(color = MaterialTheme.colorScheme.onPrimaryContainer)
                         Spacer(Modifier.width(8.dp))
                     }
@@ -135,12 +141,22 @@ internal fun ThreadItemBubble(item: ThreadItem, onCancel: () -> Unit) {
                     .padding(12.dp),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = item.text,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (item.playing) {
+                    // A pending reply shows the busy animation as a loading
+                    // indicator until its text arrives (issue #38 follow-up).
+                    if (item.pending) {
+                        BusyDots(color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    if (item.text.isNotEmpty()) {
+                        Text(
+                            text = item.text,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
+                    if (item.playing && !item.pending) {
                         CancelGlyph(
                             onClick = onCancel,
                             contentDescription = "Stop playback",
@@ -205,18 +221,49 @@ private fun BusyDots(color: Color) {
     }
 }
 
-/** A press-and-hold button: [onPress] on finger down, [onRelease] on finger up.
- * The callbacks are read through [rememberUpdatedState] so an ongoing gesture
- * always uses the latest lambdas without restarting the pointer input. */
+/**
+ * The hold threshold in milliseconds (issue #38): a finger released before
+ * this converts the gesture to tap mode (the VAD ends the run); a finger
+ * still down at this threshold is push-to-talk ([onRelease] on finger up).
+ */
+internal const val HOLD_THRESHOLD_MS = 300L
+
+/**
+ * A tap-to-talk / hold-to-talk button (issue #38). Finger down starts a
+ * voice run immediately via [onPress]. If the finger is released before
+ * [HOLD_THRESHOLD_MS], the run keeps listening in tap mode: the on-device
+ * VAD (issue #37) sends the end-of-speech byte after silence. If the finger
+ * is still down at the threshold, [onHoldThresholdCrossed] fires and the
+ * gesture is push-to-talk: releasing calls [onRelease]. While a tap-mode
+ * run is listening ([tapModeActive]), a second tap calls [onTapCancel]
+ * instead of starting a new run.
+ *
+ * The threshold wait sits inside the cleanup guard: leaving composition or
+ * a cancelled gesture during the first 300 ms still calls [onRelease], so
+ * the microphone never keeps recording after the button disappears (issue
+ * #38 review). A gesture cancellation (the pointer leaving the button) is
+ * distinguished from a short release: only an actual pointer-up within the
+ * threshold enters tap mode.
+ *
+ * The callbacks are read through [rememberUpdatedState] so an ongoing
+ * gesture always uses the latest lambdas without restarting the pointer
+ * input.
+ */
 @Composable
 internal fun HoldToTalkButton(
     label: String,
     onPress: () -> Boolean,
     onRelease: () -> Unit,
+    onTapCancel: () -> Unit,
+    onHoldThresholdCrossed: () -> Unit,
+    tapModeActive: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val pressState by rememberUpdatedState(onPress)
     val releaseState by rememberUpdatedState(onRelease)
+    val tapCancelState by rememberUpdatedState(onTapCancel)
+    val holdThresholdState by rememberUpdatedState(onHoldThresholdCrossed)
+    val tapModeState by rememberUpdatedState(tapModeActive)
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -225,13 +272,50 @@ internal fun HoldToTalkButton(
             .pointerInput(Unit) {
                 awaitEachGesture {
                     awaitFirstDown()
+                    // A second tap while a tap-mode run listens cancels it
+                    // (issue #38: toggle off).
+                    if (tapModeState) {
+                        tapCancelState()
+                        return@awaitEachGesture
+                    }
                     val started = pressState()
+                    if (!started) return@awaitEachGesture
+                    // True only on a confirmed short release (pointer up
+                    // within the threshold): tap mode, where the VAD ends
+                    // the run and onRelease must not fire.
+                    var tapMode = false
                     try {
+                        var released = false
+                        var gestureCancelled = false
+                        withTimeoutOrNull(HOLD_THRESHOLD_MS) {
+                            val change = waitForUpOrCancellation()
+                            if (change != null) released = true
+                            else gestureCancelled = true
+                        }
+                        if (released) {
+                            // Finger up before the threshold: tap mode. The
+                            // VAD ends the run; do not call onRelease.
+                            tapMode = true
+                            return@awaitEachGesture
+                        }
+                        if (gestureCancelled) {
+                            // The pointer left the button before the
+                            // threshold: not a tap. The finally block calls
+                            // onRelease to stop the microphone.
+                            return@awaitEachGesture
+                        }
+                        // Finger still down at the threshold: push-to-talk.
+                        // Disable VAD auto-endpointing, then wait for the
+                        // release.
+                        holdThresholdState()
                         waitForUpOrCancellation()
                     } finally {
-                        // Also on cancellation (for example the screen leaving
-                        // composition): the microphone must not keep recording.
-                        if (started) releaseState()
+                        // On cancellation (for example the screen leaving
+                        // composition), on a cancelled gesture, and after a
+                        // completed hold: the microphone must not keep
+                        // recording. Only a confirmed short release (tap
+                        // mode) skips this.
+                        if (!tapMode) releaseState()
                     }
                 }
             },

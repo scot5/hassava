@@ -37,6 +37,32 @@ class ChatThreadTest {
     }
 
     @Test
+    fun markUserMessageSent_setsSentFlag() = runTest {
+        val thread = ChatThread()
+        val id = thread.appendPendingUserMessage("hello", typed = true)
+
+        thread.markUserMessageSent(id)
+
+        assertEquals(
+            ThreadItem.UserMessage(id, "hello", typed = true, pending = true, sent = true),
+            thread.items.value[0],
+        )
+    }
+
+    @Test
+    fun markUserMessageSent_ignoresUnknownId() = runTest {
+        val thread = ChatThread()
+        thread.appendPendingUserMessage("hello", typed = true)
+
+        thread.markUserMessageSent(999)
+
+        assertEquals(
+            ThreadItem.UserMessage(0, "hello", typed = true, pending = true, sent = false),
+            thread.items.value[0],
+        )
+    }
+
+    @Test
     fun finishUserMessage_dropsPendingButKeepsMessage() = runTest {
         val thread = ChatThread()
         val id = thread.appendPendingUserMessage("hello", typed = true)
@@ -85,6 +111,51 @@ class ChatThreadTest {
     }
 
     @Test
+    fun appendPendingReply_showsLoadingIndicator() = runTest {
+        val thread = ChatThread()
+        val id = thread.appendPendingReply()
+
+        assertEquals(
+            ThreadItem.AssistantReply(id, "", pending = true),
+            thread.items.value[0],
+        )
+    }
+
+    @Test
+    fun setReplyText_fillsPendingReplyAndClearsPending() = runTest {
+        val thread = ChatThread()
+        val id = thread.appendPendingReply()
+
+        thread.setReplyText(id, "The light is on", conversationId = "conv-1")
+
+        assertEquals(
+            ThreadItem.AssistantReply(id, "The light is on", pending = false),
+            thread.items.value[0],
+        )
+        assertEquals("conv-1", thread.conversationId)
+    }
+
+    @Test
+    fun removePendingReply_removesOnlyWhilePending() = runTest {
+        val thread = ChatThread()
+        val pendingId = thread.appendPendingReply()
+        val filledId = thread.appendPendingReply()
+        thread.setReplyText(filledId, "Hello", conversationId = "conv-1")
+
+        // Removing the pending reply works.
+        thread.removePendingReply(pendingId)
+        assertEquals(1, thread.items.value.size)
+
+        // Removing the filled reply is a no-op: it has its text.
+        thread.removePendingReply(filledId)
+        assertEquals(1, thread.items.value.size)
+        assertEquals(
+            ThreadItem.AssistantReply(filledId, "Hello", pending = false),
+            thread.items.value[0],
+        )
+    }
+
+    @Test
     fun setReplyPlaying_marksOnlyTheTargetReply() = runTest {
         val thread = ChatThread()
         val firstId = thread.appendReply("first reply", conversationId = "conv-1")
@@ -123,12 +194,36 @@ class ChatThreadTest {
     @Test
     fun appendError_addsToThread() = runTest {
         val thread = ChatThread()
-        thread.appendError("Pipeline failure")
+        val id = thread.appendError("Pipeline failure")
 
         val items = thread.items.value
         assertEquals(1, items.size)
         assertTrue(items[0] is ThreadItem.ErrorMessage)
         assertEquals("Pipeline failure", (items[0] as ThreadItem.ErrorMessage).text)
+        assertEquals(id, (items[0] as ThreadItem.ErrorMessage).id)
+    }
+
+    @Test
+    fun removeError_removesOnlyTheTargetError() = runTest {
+        val thread = ChatThread()
+        val first = thread.appendError("First error")
+        thread.appendError("Second error")
+
+        thread.removeError(first)
+
+        val items = thread.items.value
+        assertEquals(1, items.size)
+        assertEquals("Second error", (items[0] as ThreadItem.ErrorMessage).text)
+    }
+
+    @Test
+    fun removeError_ignoresUnknownId() = runTest {
+        val thread = ChatThread()
+        thread.appendError("Error")
+
+        thread.removeError(999)
+
+        assertEquals(1, thread.items.value.size)
     }
 
     @Test

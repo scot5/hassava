@@ -42,16 +42,30 @@ of spec 03 later: each reply can carry a card rendered as a thread item.
   slot is only released once that run is active or its collector ends.
 - **In-progress messages carry their own Cancel** (issue #30, decision with
   the owner 2026-12-25). A run in progress shows as a pending bubble in the
-  thread with an animated "…" and a cancel button on the bubble — there is no
-  separate Cancel button at the bottom. A voice run shows a placeholder
-  bubble from the press; the transcript fills it in place when HA sends it.
-  The reply ends the pending state. Cancelling removes the run's bubble from
-  the thread. A run cancelled while still waiting for the connection is never
-  transmitted; a connected run may already have sent its command, which
-  cancel cannot undo (spec 01). A reply that is playing offers a stop button
-  on its bubble (spec 01: cancel works from every active state). Only the
-  active run's bubbles ever show a cancel or stop control — an old bubble's
-  button cannot cancel a newer run (issue #30).
+  thread with a cancel button on the bubble — there is no separate Cancel
+  button at the bottom. A voice run shows a placeholder bubble from the
+  press; the transcript fills it in place when HA sends it. The reply ends
+  the pending state. Cancelling removes the run's bubble from the thread. A
+  run cancelled while still waiting for the connection is never transmitted;
+  a connected run may already have sent its command, which cancel cannot
+  undo (spec 01). A reply that is playing offers a stop button on its
+  bubble (spec 01: cancel works from every active state). Only the active
+  run's bubbles ever show a cancel or stop control — an old bubble's button
+  cannot cancel a newer run (issue #30).
+- **Busy animation stops when the message is sent** (issue #38 follow-up).
+  The animated "…" on an outgoing bubble shows only while the message is
+  still being recorded or transmitted: for voice until the transcript
+  arrives, for typed until HA accepts the run (`run-start`). Once the
+  message is sent, the animation stops and the cancel button stays until
+  the run ends — the user sees their message is with HA, not still being
+  recorded.
+- **Assistant reply shows a loading indicator while processing** (issue #38
+  follow-up). When the user's message is sent, a pending assistant bubble
+  appears in the thread with the busy animation — the assistant is
+  "thinking". When the reply text arrives, it fills the bubble in place
+  and the animation stops. A run that ends without delivering a reply
+  (error, cancel) removes the pending bubble, so no empty loading
+  indicator is left behind.
 
 ## Layout
 
@@ -59,14 +73,31 @@ of spec 03 later: each reply can carry a card rendered as a thread item.
   the assistant's replies as chat bubbles; the run status (Waiting for
   connection, Listening, Processing, Speaking) shows as a transient line,
   and errors appear in the thread.
-- Input bar at the bottom: hold-to-talk button and the text field with a
-  send action.
+- Input bar at the bottom: talk button (tap-to-talk and hold-to-talk, issue
+  #38) and the text field with a send action.
 - Cancel lives on the in-progress message bubbles (pending user messages and
-  a playing reply), not in a separate button, and the hold button must not
+  a playing reply), not in a separate button, and the talk button must not
   move while a gesture is in progress — the milestone 2 lesson.
 
 ## Behaviour
 
+- **Tap-to-talk and hold-to-talk** (issue #38, decision with the owner
+  2026-12-25). Finger down starts a voice run immediately. If the finger is
+  released before the 300 ms hold threshold, the run keeps listening in tap
+  mode: the on-device VAD (spec 01 § Assist pipeline, issue #37) sends the
+  end-of-speech byte after 2 s of silence, or surfaces NoSpeechDetected
+  after 5 s without speech. If the finger is still down at the threshold,
+  the gesture converts to push-to-talk: releasing the finger stops the audio
+  input as before. A second tap while a tap-mode run listens cancels it
+  (toggle off); the button label reads "Listening… (tap to cancel)" in that
+  state. Cancel stays reachable on the in-progress bubbles in every active
+  state. Push-to-talk always remains available (spec 01 § Later: raise to
+  talk). The button is shared by the main screen and the assistant sheet.
+  In push-to-talk mode, releasing the finger when the VAD detected no
+  speech surfaces NoSpeechDetected locally — silence is never sent to HA
+  (issue #38 follow-up). The "No speech detected" error dismisses itself
+  from the thread after 5 seconds: it is transient, the user just talks
+  again. All other errors stay in the thread.
 - Follow-up questions keep the HA `conversation_id` until the thread is
   cleared.
 - A run that waits for the connection shows "Waiting for connection…"; its
