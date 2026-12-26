@@ -328,6 +328,7 @@ class RunHost(
     fun cancel() {
         activeBubbleId?.let { chatThread.removeUserMessage(it) }
         activeBubbleId = null
+        activeReplyId?.let { chatThread.removePendingReply(it) }
         activeReplyId = null
         chatThread.setReplyPlaying(null, false)
         voiceRunJob?.cancel()
@@ -367,11 +368,14 @@ class RunHost(
     /** Ends the bubble of the run behind [bubbleId]: the cancel button goes
     * away, the message stays. Clears [activeBubbleId] and [activeReplyId]
     * only when they still point at this run, so a retiring run cannot
-    * finish a newer run's bubbles (issue #30). */
+    * finish a newer run's bubbles (issue #30). A pending assistant reply
+    * that never received its text is removed, so no empty loading bubble
+    * is left behind (issue #38 follow-up). */
     private fun finishBubble(bubbleId: Long) {
         chatThread.finishUserMessage(bubbleId)
         if (activeBubbleId == bubbleId) {
             activeBubbleId = null
+            activeReplyId?.let { chatThread.removePendingReply(it) }
             activeReplyId = null
             chatThread.setReplyPlaying(null, false)
         }
@@ -394,19 +398,36 @@ class RunHost(
         when (event) {
             is PipelineEvent.RunStarted -> {
                 chatThread.setConversationId(event.conversationId)
-                // Typed: HA accepted the run, the message is sent.
-                if (typed) chatThread.markUserMessageSent(bubbleId)
+                // Typed: HA accepted the run, the message is sent. The
+                // assistant's loading indicator appears in the thread
+                // (issue #38 follow-up).
+                if (typed) {
+                    chatThread.markUserMessageSent(bubbleId)
+                    activeReplyId = chatThread.appendPendingReply()
+                }
             }
             is PipelineEvent.TranscriptReceived -> {
                 chatThread.setUserMessageText(bubbleId, event.text)
-                // Voice: the transcript arrived, the message is sent.
+                // Voice: the transcript arrived, the message is sent. The
+                // assistant's loading indicator appears in the thread
+                // (issue #38 follow-up).
                 chatThread.markUserMessageSent(bubbleId)
+                activeReplyId = chatThread.appendPendingReply()
             }
             is PipelineEvent.ReplyReceived -> {
+                // Fill in the pending reply's text: the loading indicator
+                // stops and the reply shows (issue #38 follow-up). Falls
+                // back to appending when no pending reply exists (for
+                // example a voice run whose transcript never arrived).
+                val replyId = activeReplyId
+                if (replyId != null) {
+                    chatThread.setReplyText(replyId, event.text, event.conversationId)
+                } else {
+                    activeReplyId = chatThread.appendReply(event.text, event.conversationId)
+                }
                 // The pending bubble keeps its cancel control through TTS
                 // preparation (status stays PROCESSING until tts-end sets
                 // SPEAKING); RunFinished or the collector's finally ends it.
-                activeReplyId = chatThread.appendReply(event.text, event.conversationId)
             }
             is PipelineEvent.Failed -> {
                 finishBubble(bubbleId)

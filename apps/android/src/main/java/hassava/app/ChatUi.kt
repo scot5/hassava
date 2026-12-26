@@ -141,12 +141,22 @@ internal fun ThreadItemBubble(item: ThreadItem, onCancel: () -> Unit) {
                     .padding(12.dp),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = item.text,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (item.playing) {
+                    // A pending reply shows the busy animation as a loading
+                    // indicator until its text arrives (issue #38 follow-up).
+                    if (item.pending) {
+                        BusyDots(color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    if (item.text.isNotEmpty()) {
+                        Text(
+                            text = item.text,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
+                    if (item.playing && !item.pending) {
                         CancelGlyph(
                             onClick = onCancel,
                             contentDescription = "Stop playback",

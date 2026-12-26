@@ -111,6 +111,51 @@ class ChatThreadTest {
     }
 
     @Test
+    fun appendPendingReply_showsLoadingIndicator() = runTest {
+        val thread = ChatThread()
+        val id = thread.appendPendingReply()
+
+        assertEquals(
+            ThreadItem.AssistantReply(id, "", pending = true),
+            thread.items.value[0],
+        )
+    }
+
+    @Test
+    fun setReplyText_fillsPendingReplyAndClearsPending() = runTest {
+        val thread = ChatThread()
+        val id = thread.appendPendingReply()
+
+        thread.setReplyText(id, "The light is on", conversationId = "conv-1")
+
+        assertEquals(
+            ThreadItem.AssistantReply(id, "The light is on", pending = false),
+            thread.items.value[0],
+        )
+        assertEquals("conv-1", thread.conversationId)
+    }
+
+    @Test
+    fun removePendingReply_removesOnlyWhilePending() = runTest {
+        val thread = ChatThread()
+        val pendingId = thread.appendPendingReply()
+        val filledId = thread.appendPendingReply()
+        thread.setReplyText(filledId, "Hello", conversationId = "conv-1")
+
+        // Removing the pending reply works.
+        thread.removePendingReply(pendingId)
+        assertEquals(1, thread.items.value.size)
+
+        // Removing the filled reply is a no-op: it has its text.
+        thread.removePendingReply(filledId)
+        assertEquals(1, thread.items.value.size)
+        assertEquals(
+            ThreadItem.AssistantReply(filledId, "Hello", pending = false),
+            thread.items.value[0],
+        )
+    }
+
+    @Test
     fun setReplyPlaying_marksOnlyTheTargetReply() = runTest {
         val thread = ChatThread()
         val firstId = thread.appendReply("first reply", conversationId = "conv-1")

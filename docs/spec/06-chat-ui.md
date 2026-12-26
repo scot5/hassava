@@ -59,6 +59,13 @@ of spec 03 later: each reply can carry a card rendered as a thread item.
   message is sent, the animation stops and the cancel button stays until
   the run ends — the user sees their message is with HA, not still being
   recorded.
+- **Assistant reply shows a loading indicator while processing** (issue #38
+  follow-up). When the user's message is sent, a pending assistant bubble
+  appears in the thread with the busy animation — the assistant is
+  "thinking". When the reply text arrives, it fills the bubble in place
+  and the animation stops. A run that ends without delivering a reply
+  (error, cancel) removes the pending bubble, so no empty loading
+  indicator is left behind.
 
 ## Layout
 

@@ -215,6 +215,7 @@ class AppViewModelTest {
 
         // The transcript fills the placeholder in place, still pending.
         // The message is now sent: the busy animation stops (issue #38).
+        // The assistant's loading indicator appears as a pending reply.
         transport.serverSends(
             """{"id":$id,"type":"event","event":{"type":"stt-end","data":{"stt_output":{"text":"Turn on the light"}},"timestamp":"t"}}""",
         )
@@ -222,11 +223,13 @@ class AppViewModelTest {
         assertEquals(
             listOf(
                 ThreadItem.UserMessage(0, "Turn on the light", typed = false, pending = true, sent = true),
+                ThreadItem.AssistantReply(1, "", pending = true),
             ),
             vm.uiState.value.thread,
         )
 
-        // The reply ends the bubble's pending state and joins the thread.
+        // The reply fills in the pending bubble: the loading indicator stops
+        // and the reply text shows.
         transport.serverSends(
             """{"id":$id,"type":"event","event":{"type":"intent-end","data":{"intent_output":{"response":{"speech":{"plain":{"speech":"The light is on"}}},"conversation_id":"conv-1","continue_conversation":false}},"timestamp":"t"}}""",
         )
@@ -317,6 +320,52 @@ class AppViewModelTest {
         assertTrue(vm.sendTyped("Turn on the light"))
         runCurrent()
         assertFalse(vm.uiState.value.tapModeActive)
+    }
+
+    @Test
+    fun pendingReplyRemovedWhenRunFailsAfterTranscript() = runVmTest { factory, vm ->
+        val transport = connect(vm, factory)
+
+        // Voice run: transcript arrives, pending reply appears.
+        assertTrue(vm.startTalking())
+        runCurrent()
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id = Json.parseToJsonElement(
+            transport.sentTexts().last { it.contains("assist_pipeline/run") },
+        ).jsonObject["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends("""{"id":$id,"type":"result","success":true,"result":null}""")
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-1","runner_data":{"stt_binary_handler_id":3,"timeout":60}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-start","data":{"engine":"stt.x"},"timestamp":"t"}}""",
+        )
+        runCurrent()
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-end","data":{"stt_output":{"text":"Turn on the light"}},"timestamp":"t"}}""",
+        )
+        runCurrent()
+
+        // The pending reply is in the thread.
+        assertTrue(
+            vm.uiState.value.thread.any {
+                it is ThreadItem.AssistantReply && it.pending
+            },
+            "pending reply shows while processing",
+        )
+
+        // The pipeline fails: the pending reply is removed, the error stays.
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-end","data":null,"timestamp":"t"}}""",
+        )
+        runCurrent()
+
+        assertTrue(
+            vm.uiState.value.thread.none {
+                it is ThreadItem.AssistantReply && it.pending
+            },
+            "pending reply removed when run ends without a reply",
+        )
     }
 
     @Test

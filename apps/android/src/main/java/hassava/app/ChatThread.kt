@@ -28,8 +28,10 @@ sealed interface ThreadItem {
     ) : ThreadItem
 
     /**
-     * The assistant's spoken reply, also shown as text. While [playing] is
-     * true the reply is being spoken and the bubble offers a stop button
+     * The assistant's spoken reply, also shown as text. While [pending] is
+     * true the reply has not arrived yet: the bubble shows the busy
+     * animation as a loading indicator (issue #38 follow-up). While [playing]
+     * is true the reply is being spoken and the bubble offers a stop button
      * (spec 01: cancel works from every active state). [id] ties the reply
      * to its run, so only the active run's reply ever shows the stop button
      * (issue #30).
@@ -38,6 +40,7 @@ sealed interface ThreadItem {
         val id: Long,
         val text: String,
         val playing: Boolean = false,
+        val pending: Boolean = false,
     ) : ThreadItem
 
     /**
@@ -127,6 +130,58 @@ class ChatThread {
         val id = nextId++
         _items.update { it + ThreadItem.AssistantReply(id, text) }
         return id
+    }
+
+    /**
+     * Appends a pending assistant reply: a loading indicator shown while
+     * the assistant is processing, before the reply text arrives (issue #38
+     * follow-up). Returns the reply's id; [setReplyText] fills it in.
+     */
+    fun appendPendingReply(): Long {
+        val id = nextId++
+        _items.update { it + ThreadItem.AssistantReply(id, "", pending = true) }
+        return id
+    }
+
+    /**
+     * Fills in the text of a pending assistant reply and clears its pending
+     * flag: the loading indicator stops and the reply text shows (issue #38
+     * follow-up). Records the conversation id for follow-ups.
+     */
+    fun setReplyText(id: Long, text: String, conversationId: String) {
+        this.conversationId = conversationId
+        _items.update { items ->
+            items.map { item ->
+                if (item is ThreadItem.AssistantReply && item.id == id) {
+                    item.copy(text = text, pending = false)
+                } else {
+                    item
+                }
+            }
+        }
+    }
+
+    /**
+     * Removes the reply behind [id]: a pending reply that never received
+     * its text is removed when the run ends without one (issue #38
+     * follow-up), like an empty voice placeholder.
+     */
+    fun removeReply(id: Long) {
+        _items.update { items -> items.filterNot { it is ThreadItem.AssistantReply && it.id == id } }
+    }
+
+    /**
+     * Removes the reply behind [id] only while it is still pending (no text
+     * yet): a run that ends without delivering its reply leaves no empty
+     * loading bubble behind (issue #38 follow-up). A reply that already has
+     * its text is kept.
+     */
+    fun removePendingReply(id: Long) {
+        _items.update { items ->
+            items.filterNot {
+                it is ThreadItem.AssistantReply && it.id == id && it.pending
+            }
+        }
     }
 
     /**
