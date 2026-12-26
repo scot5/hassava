@@ -118,19 +118,23 @@ class VadAudioInputTest {
     @Test
     fun silenceStopIsTerminalQueuedSpeechIsNotForwarded() = runTest {
         // Speech (5), then silence reaching the 20-chunk threshold at chunk
-        // 24, then more speech (chunks 25-29) already queued by the delegate.
-        // The done flag must prevent the queued speech from being forwarded.
+        // 24, then more speech (chunks 25-29) already buffered by the
+        // delegate. The done flag must prevent the buffered speech from
+        // being forwarded even though the delegate keeps emitting after
+        // stop() (simulating AndroidAudioInput's buffered channelFlow).
         val probabilities =
             List(5) { 0.9f } + List(20) { 0.1f } + List(5) { 0.9f }
         val detector = FakeVadDetector(probabilities)
-        val delegate = FakeChunkedAudioInput()
+        // Emits all 30 chunks regardless of stop(): chunks 25-29 are the
+        // buffered audio that must not reach the core.
+        val delegate = BufferedFakeChunkedAudioInput(totalChunks = 30)
         val input = VadAudioInput(delegate, detector)
 
         val received = mutableListOf<ByteArray>()
         input.start().collect { received.add(it) }
 
         // Only chunks 0-23 are sent; the stop at chunk 24 is terminal, so the
-        // queued speech at chunks 25-29 never reaches the core.
+        // buffered speech at chunks 25-29 never reaches the core.
         assertEquals(24, received.size, "no audio after the VAD endpoint")
         assertEquals((0 until 24).toList(), received.chunkIndices(), "chunks in order")
         assertTrue(delegate.stopped)
@@ -173,6 +177,27 @@ private class FakeChunkedAudioInput : AudioInput {
         while (!stopped) {
             emit(ByteArray(3200) { if (it == 0) index.toByte() else 0 })
             index++
+        }
+    }
+
+    override fun stop() {
+        stopped = true
+    }
+}
+
+/**
+ * Fake microphone that emits a fixed number of chunks regardless of
+ * [stop], simulating the buffered channelFlow of [AndroidAudioInput]:
+ * chunks already read from the recorder can still be delivered after
+ * stop() sets the recording flag. Used to verify that VadAudioInput's
+ * done flag makes the silence stop terminal.
+ */
+private class BufferedFakeChunkedAudioInput(private val totalChunks: Int) : AudioInput {
+    var stopped = false
+
+    override fun start(): Flow<ByteArray> = flow {
+        for (index in 0 until totalChunks) {
+            emit(ByteArray(3200) { if (it == 0) index.toByte() else 0 })
         }
     }
 
