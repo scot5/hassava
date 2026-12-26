@@ -96,38 +96,21 @@ class VadAudioInput(
         try {
             delegate.start().collect { chunk ->
                 if (done) return@collect
-                when (val action = state.process(chunk)) {
+                when (val action = state.process(chunk, autoEndpointEnabled)) {
                     is VadState.Action.Send -> action.chunks.forEach { send(it) }
                     VadState.Action.Buffer -> Unit
                     VadState.Action.Stop -> {
-                        if (autoEndpointEnabled) {
-                            // Sustained silence after speech in tap mode: stop
-                            // the delegate, which completes its flow and thereby
-                            // this one. The core then sends the end-of-speech
-                            // byte. The done flag makes this terminal: a chunk
-                            // already queued by the recorder is never forwarded.
-                            done = true
-                            delegate.stop()
-                            return@collect
-                        }
-                        // Push-to-talk mode (issue #38): silence after speech
-                        // does not end the run; recording continues until the
-                        // finger is released. Send the chunk and keep going.
-                        send(chunk)
+                        // Sustained silence after speech in tap mode: stop the
+                        // delegate, which completes its flow and thereby this
+                        // one. The core then sends the end-of-speech byte. The
+                        // done flag makes this terminal: a chunk already queued
+                        // by the recorder is never forwarded.
+                        done = true
+                        delegate.stop()
+                        return@collect
                     }
-                    VadState.Action.NoSpeech -> {
-                        if (autoEndpointEnabled) {
-                            throw HaException(HaError.NoSpeechDetected)
-                        }
-                        // Push-to-talk mode (issue #38 review): the no-speech
-                        // timeout does not apply — the user may hold the
-                        // button silently for any length before speaking.
-                        // Drop the silent chunk and keep listening; speech
-                        // detection continues on subsequent chunks. The
-                        // release-time check (externalStopRequested &&
-                        // !hasDetectedSpeech) still surfaces NoSpeechDetected
-                        // if the user never spoke.
-                    }
+                    VadState.Action.NoSpeech ->
+                        throw HaException(HaError.NoSpeechDetected)
                 }
             }
             // The delegate's flow completed. On an external stop (push-to-talk
@@ -192,13 +175,13 @@ private class VadState(
         data object NoSpeech : Action
     }
 
-    fun process(chunk: ByteArray): Action {
+    fun process(chunk: ByteArray, autoEndpointEnabled: Boolean): Action {
         chunksSeen++
         val probability = detector.process(toSamples(chunk))
         return when {
             probability >= speechThreshold -> onSpeech(chunk)
-            speechStarted -> onSilenceAfterSpeech(chunk)
-            else -> onSilenceBeforeSpeech(chunk)
+            speechStarted -> onSilenceAfterSpeech(chunk, autoEndpointEnabled)
+            else -> onSilenceBeforeSpeech(chunk, autoEndpointEnabled)
         }
     }
 
@@ -217,19 +200,26 @@ private class VadState(
         return Action.Send(toSend)
     }
 
-    /** Silence after speech: count it; stop the flow at the silence window. */
-    private fun onSilenceAfterSpeech(chunk: ByteArray): Action {
+    /** Silence after speech: count it; stop at the silence window in tap
+     * mode, keep sending in push-to-talk mode (issue #38). */
+    private fun onSilenceAfterSpeech(chunk: ByteArray, autoEndpointEnabled: Boolean): Action {
         silentChunks++
-        return if (silentChunks >= silenceChunks) {
+        return if (autoEndpointEnabled && silentChunks >= silenceChunks) {
             Action.Stop
         } else {
             Action.Send(listOf(chunk))
         }
     }
 
-    /** Silence before any speech: buffer, or fail at the no-speech timeout. */
-    private fun onSilenceBeforeSpeech(chunk: ByteArray): Action {
-        if (chunksSeen >= noSpeechChunks) return Action.NoSpeech
+    /** Silence before any speech: buffer, or fail at the no-speech timeout
+     * in tap mode. In push-to-talk mode (issue #38 review) the timeout does
+     * not apply; the buffer is capped at the timeout window and further
+     * silent chunks are dropped, so the opening words are not clipped when
+     * speech finally starts. */
+    private fun onSilenceBeforeSpeech(chunk: ByteArray, autoEndpointEnabled: Boolean): Action {
+        if (chunksSeen >= noSpeechChunks) {
+            return if (autoEndpointEnabled) Action.NoSpeech else Action.Buffer
+        }
         preSpeechBuffer.add(chunk)
         return Action.Buffer
     }
