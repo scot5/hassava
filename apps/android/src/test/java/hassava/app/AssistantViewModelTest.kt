@@ -33,13 +33,13 @@ import kotlin.test.assertTrue
 class AssistantViewModelTest {
 
     @Test
-    fun notConfiguredShowsWarning() = runSheetTest { _, sheet, _ ->
+    fun notConfiguredShowsWarning() = runSheetTest { _, sheet, _, _ ->
         // No stored profile: the sheet says so and offers to open the main app.
         assertFalse(sheet.uiState.value.configured)
     }
 
     @Test
-    fun configuredSheetSeesTheSharedConnection() = runSheetTest { factory, sheet, main ->
+    fun configuredSheetSeesTheSharedConnection() = runSheetTest { factory, sheet, main, _ ->
         connect(main, factory)
         assertTrue(sheet.uiState.value.configured)
         assertEquals(AssistStatus.IDLE, sheet.uiState.value.status)
@@ -48,7 +48,7 @@ class AssistantViewModelTest {
     }
 
     @Test
-    fun mainRunLandsOnlyInTheMainThread() = runSheetTest { factory, sheet, main ->
+    fun mainRunLandsOnlyInTheMainThread() = runSheetTest { factory, sheet, main, _ ->
         val transport = connect(main, factory)
 
         assertTrue(main.sendTyped("Turn on the light"))
@@ -76,7 +76,7 @@ class AssistantViewModelTest {
     }
 
     @Test
-    fun sheetRunLandsOnlyInTheSheetThread() = runSheetTest { factory, sheet, main ->
+    fun sheetRunLandsOnlyInTheSheetThread() = runSheetTest { factory, sheet, main, _ ->
         val transport = connect(main, factory)
 
         // A voice run from the sheet: press, transcript, reply (issue #30 flow).
@@ -115,7 +115,7 @@ class AssistantViewModelTest {
     }
 
     @Test
-    fun followUpKeepsEachScreensOwnConversationId() = runSheetTest { factory, sheet, main ->
+    fun followUpKeepsEachScreensOwnConversationId() = runSheetTest { factory, sheet, main, _ ->
         val transport = connect(main, factory)
 
         // One typed exchange on each screen, then a follow-up on each: the
@@ -168,7 +168,7 @@ class AssistantViewModelTest {
     }
 
     @Test
-    fun sheetShowsCleartextWarningForLocalWsProfile() = runSheetTest { factory, sheet, main ->
+    fun sheetShowsCleartextWarningForLocalWsProfile() = runSheetTest { factory, sheet, main, _ ->
         // http://ha.local normalizes to ws://ha.local: local, so spec 01
         // allows it only with a warning — the sheet must show it too.
         connect(main, factory)
@@ -177,7 +177,7 @@ class AssistantViewModelTest {
     }
 
     @Test
-    fun sheetShowsNoWarningForWssProfile() = runSheetTest { factory, sheet, main ->
+    fun sheetShowsNoWarningForWssProfile() = runSheetTest { factory, sheet, main, _ ->
         main.saveSettings("https://ha.example.com", "TOKEN")
         runCurrent()
         val transport = factory.transports.last()
@@ -190,7 +190,7 @@ class AssistantViewModelTest {
     }
 
     @Test
-    fun hiddenSheetRetractsItsRunAndStartsFreshNextTime() = runSheetTest { factory, sheet, main ->
+    fun hiddenSheetRetractsItsRunAndStartsFreshNextTime() = runSheetTest { factory, sheet, main, _ ->
         val transport = connect(main, factory)
 
         // The sheet runs a voice command.
@@ -223,7 +223,7 @@ class AssistantViewModelTest {
     }
 
     @Test
-    fun mainClearDoesNotCancelTheSheetsRun() = runSheetTest { factory, sheet, main ->
+    fun mainClearDoesNotCancelTheSheetsRun() = runSheetTest { factory, sheet, main, _ ->
         val transport = connect(main, factory)
 
         assertTrue(sheet.startTalking())
@@ -249,7 +249,7 @@ class AssistantViewModelTest {
     }
 
     @Test
-    fun waitingSlotIsSharedAcrossScreens() = runSheetTest { factory, sheet, main ->
+    fun waitingSlotIsSharedAcrossScreens() = runSheetTest { factory, sheet, main, _ ->
         connect(main, factory)
         factory.online = false
         factory.transports.last().close()
@@ -313,9 +313,30 @@ class AssistantViewModelTest {
         assertTrue(main.sendTyped("Turn off the lights"))
     }
 
+    @Test
+    fun heldSlotRefusesSubmissionsAtIdleStatus() = runSheetTest { factory, sheet, main, connection ->
+        connect(main, factory)
+        assertEquals(AssistStatus.IDLE, main.uiState.value.status)
+
+        // Simulate the recovery window (CodeRabbit review of PR #36): the
+        // core publishes Idle on auth_ok before the waiting run registers,
+        // so the shared slot is held while the status reads Idle. Reserve
+        // the slot directly and check that both screens are refused at this
+        // status — the admission rule, without the scheduler interleaving.
+        val token = Any()
+        assertTrue(connection.reserveWaitingRun(token))
+        assertFalse(main.sendTyped("Turn off the lights"))
+        assertFalse(sheet.startTalking())
+
+        // Once the slot is released, submissions are admitted again.
+        connection.releaseWaitingRun(token)
+        assertTrue(main.sendTyped("Turn off the lights"))
+        runCurrent()
+    }
+
     /** Runs [block] with both screens on one shared connection (issue #33). */
     private fun runSheetTest(
-        block: suspend TestScope.(factory: FakeTransportFactory, sheet: AssistantViewModel, main: AppViewModel) -> Unit,
+        block: suspend TestScope.(factory: FakeTransportFactory, sheet: AssistantViewModel, main: AppViewModel, connection: HaConnection) -> Unit,
     ) = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         try {
@@ -346,7 +367,7 @@ class AssistantViewModelTest {
                 audioInputFactory = { FakeAudioInput() },
                 audioOutputFactory = { FakeAudioOutput() },
             )
-            block(factory, sheet, main)
+            block(factory, sheet, main, connection)
         } finally {
             Dispatchers.resetMain()
         }
