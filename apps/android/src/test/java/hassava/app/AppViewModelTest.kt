@@ -235,6 +235,82 @@ class AppViewModelTest {
         )
     }
 
+    @Test
+    fun tapModeActiveAfterStartTalkingClearedByStopTalking() = runVmTest { factory, vm ->
+        connect(vm, factory)
+
+        // Finger down starts a run; tap mode is active until stopTalking.
+        assertTrue(vm.startTalking())
+        runCurrent()
+        assertTrue(vm.uiState.value.tapModeActive, "tap mode active after start")
+
+        // Push-to-talk release: stopTalking clears tap mode.
+        vm.stopTalking()
+        runCurrent()
+        assertFalse(vm.uiState.value.tapModeActive, "tap mode cleared by stopTalking")
+    }
+
+    @Test
+    fun tapModeActiveClearedByCancel() = runVmTest { factory, vm ->
+        connect(vm, factory)
+
+        assertTrue(vm.startTalking())
+        runCurrent()
+        assertTrue(vm.uiState.value.tapModeActive)
+
+        // Second tap in tap mode cancels the run (issue #38: toggle off).
+        vm.cancel()
+        runCurrent()
+        assertFalse(vm.uiState.value.tapModeActive, "tap mode cleared by cancel")
+        assertTrue(vm.uiState.value.thread.isEmpty())
+    }
+
+    @Test
+    fun tapModeActiveClearedWhenRunCompletes() = runVmTest { factory, vm ->
+        val transport = connect(vm, factory)
+
+        // Tap mode: startTalking without stopTalking (finger released early).
+        assertTrue(vm.startTalking())
+        runCurrent()
+        assertTrue(vm.uiState.value.tapModeActive)
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id = Json.parseToJsonElement(
+            transport.sentTexts().last { it.contains("assist_pipeline/run") },
+        ).jsonObject["id"]!!.jsonPrimitive.intOrNull!!
+
+        // The VAD ends the run (silence detected): the run completes and
+        // tap mode clears when the collector ends.
+        transport.serverSends("""{"id":$id,"type":"result","success":true,"result":null}""")
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-1","runner_data":{"stt_binary_handler_id":3,"timeout":60}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-start","data":{"engine":"stt.x"},"timestamp":"t"}}""",
+        )
+        runCurrent()
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-end","data":{"stt_output":{"text":"Turn on the light"}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"intent-end","data":{"intent_output":{"response":{"speech":{"plain":{"speech":"The light is on"}}},"conversation_id":"conv-1","continue_conversation":false}},"timestamp":"t"}}""",
+        )
+        transport.serverSends("""{"id":$id,"type":"event","event":{"type":"run-end","data":null,"timestamp":"t"}}""")
+        runCurrent()
+
+        assertEquals(AssistStatus.IDLE, vm.uiState.value.status)
+        assertFalse(vm.uiState.value.tapModeActive, "tap mode cleared when run completes")
+    }
+
+    @Test
+    fun tapModeActiveNotSetByTypedRun() = runVmTest { factory, vm ->
+        connect(vm, factory)
+
+        // Typed runs never activate tap mode (issue #38: voice only).
+        assertTrue(vm.sendTyped("Turn on the light"))
+        runCurrent()
+        assertFalse(vm.uiState.value.tapModeActive)
+    }
+
     /** Runs [block] with the Main dispatcher on the test scheduler. */
     private fun runVmTest(
         block: suspend TestScope.(factory: FakeTransportFactory, vm: AppViewModel) -> Unit,

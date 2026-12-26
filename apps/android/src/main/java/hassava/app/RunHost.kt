@@ -32,6 +32,7 @@ class RunHost(
     private val scope: CoroutineScope,
 ) {
     private val _waitingForConnection = MutableStateFlow(false)
+    private val _tapModeActive = MutableStateFlow(false)
 
     /**
      * This screen's owner token, passed to every run so the core can retract
@@ -46,6 +47,14 @@ class RunHost(
      * cancelActiveRun cannot retract it (issue #30).
      */
     val waitingForConnection: StateFlow<Boolean> = _waitingForConnection.asStateFlow()
+
+    /**
+     * True while a voice run is active in tap mode: the run started but
+     * [stopTalking] has not been called, so the on-device VAD (issue #37)
+     * decides when speech ends. The hold button shows this state and a
+     * second tap cancels the run (issue #38).
+     */
+    val tapModeActive: StateFlow<Boolean> = _tapModeActive.asStateFlow()
 
     /**
      * The microphone of the run currently accepted from the hold gesture, or
@@ -197,6 +206,11 @@ class RunHost(
         // (issue #30). Marked before the launch so a collector that ends
         // immediately still clears the flag in its finally.
         if (status == AssistStatus.ERROR) markWaiting(token)
+        // Tap mode is active from the start: the finger may be released
+        // before the hold threshold, leaving the VAD to end the run
+        // (issue #38). stopTalking (push-to-talk release) or the collector
+        // ending clears it.
+        _tapModeActive.value = true
         voiceRunJob = scope.launch {
             try {
                 c.runVoice(input, audioOutputFactory(), chatThread.conversationId, owner = runOwner)
@@ -214,12 +228,16 @@ class RunHost(
                 finishBubble(bubbleId)
                 if (currentInput === input) currentInput = null
                 if (waitingRunToken === token) clearWaiting()
+                _tapModeActive.value = false
             }
         }
         return true
     }
 
     fun stopTalking() {
+        // Push-to-talk release: the finger was held past the threshold, so
+        // stop the audio input and leave tap mode (issue #38).
+        _tapModeActive.value = false
         currentInput?.stop()
     }
 
@@ -293,6 +311,7 @@ class RunHost(
         voiceRunJob?.cancel()
         typedRunJob?.cancel()
         clearWaiting()
+        _tapModeActive.value = false
         chatThread.clear()
     }
 
@@ -313,6 +332,7 @@ class RunHost(
         voiceRunJob?.cancel()
         typedRunJob?.cancel()
         clearWaiting()
+        _tapModeActive.value = false
         // Scoped to this screen's owner token (issue #33).
         connection.currentClient()?.cancelActiveRun(runOwner)
     }

@@ -26,6 +26,8 @@ data class AssistantUiState(
     val thread: List<ThreadItem> = emptyList(),
     val error: String? = null,
     val waitingForConnection: Boolean = false,
+    /** True while a voice run is active in tap mode (issue #38). */
+    val tapModeActive: Boolean = false,
 )
 
 /**
@@ -95,6 +97,11 @@ class AssistantViewModel(
                 _uiState.update { it.copy(waitingForConnection = waiting) }
             }
         }
+        viewModelScope.launch {
+            runHost.tapModeActive.collect { active ->
+                _uiState.update { it.copy(tapModeActive = active) }
+            }
+        }
     }
 
     /** Hold-to-talk (spec 01); the run mechanics live in [RunHost]. */
@@ -157,7 +164,9 @@ class AssistantViewModel(
             return AssistantViewModel(
                 store = store,
                 connection = HaConnections.process(context, store),
-                audioInputFactory = { AndroidAudioInput(context) },
+                audioInputFactory = {
+                    VadAudioInput(AndroidAudioInput(context), SileroVadDetector(context))
+                },
                 audioOutputFactory = { AndroidAudioOutput() },
             )
         }

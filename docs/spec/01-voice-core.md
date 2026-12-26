@@ -61,7 +61,7 @@ interface DeviceController { /* see 02-device-control.md */ }
 
 `AudioOutput.stop()` latches: after it has been called, `play()` must not start playback — the stop check and the player registration are one atomic step in the implementation, so a stop that runs first refuses the playback and a stop that runs after always reaches the player. Callers use a fresh output per run. This is what makes "a queued reply cannot start playback after Cancel returns" hold even when the run loop passed its currency check just before the cancel.
 
-Implemented for Android in `apps/android`: `AndroidAudioInput` (AudioRecord, 16 kHz mono PCM chunks), `AndroidAudioOutput` (MediaPlayer), `AndroidSecureStore` (EncryptedSharedPreferences), and since milestone 3 `AndroidDeviceController` (volume on the music stream, spec 02). Since issue #37, `VadAudioInput` wraps `AndroidAudioInput` with on-device Silero VAD (TFLite) silence detection; it is a foundation not yet wired into the UI (the tap-to-talk button that uses it is issue #38).
+Implemented for Android in `apps/android`: `AndroidAudioInput` (AudioRecord, 16 kHz mono PCM chunks), `AndroidAudioOutput` (MediaPlayer), `AndroidSecureStore` (EncryptedSharedPreferences), and since milestone 3 `AndroidDeviceController` (volume on the music stream, spec 02). Since issue #37, `VadAudioInput` wraps `AndroidAudioInput` with on-device Silero VAD (TFLite) silence detection; since issue #38 it is wired into the talk button of both the main screen and the assistant sheet, where it ends tap-mode runs on silence (spec 06 § Behaviour).
 
 ## Errors the user must be able to tell apart
 

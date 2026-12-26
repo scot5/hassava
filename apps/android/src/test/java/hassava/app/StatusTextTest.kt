@@ -22,4 +22,38 @@ class StatusTextTest {
         // The status line passes the status name as the idle label.
         assertEquals("IDLE", statusText(AssistStatus.IDLE, AssistStatus.IDLE.name))
     }
+
+    @Test
+    fun tapModeListeningShowsTapToStop() {
+        // Issue #38: while a tap-mode run listens, the button label tells
+        // the user a second tap cancels the run.
+        assertEquals(
+            "Listening… (tap to stop)",
+            statusText(AssistStatus.LISTENING, "Hold to talk", tapModeActive = true),
+        )
+    }
+
+    @Test
+    fun tapModeDoesNotAffectOtherStatuses() {
+        assertEquals(
+            "Processing…",
+            statusText(AssistStatus.PROCESSING, "Hold to talk", tapModeActive = true),
+        )
+        assertEquals(
+            "Speaking…",
+            statusText(AssistStatus.SPEAKING, "Hold to talk", tapModeActive = true),
+        )
+        assertEquals(
+            "Hold to talk",
+            statusText(AssistStatus.IDLE, "Hold to talk", tapModeActive = true),
+        )
+    }
+
+    @Test
+    fun listeningWithoutTapModeKeepsPlainLabel() {
+        assertEquals(
+            "Listening…",
+            statusText(AssistStatus.LISTENING, "Hold to talk", tapModeActive = false),
+        )
+    }
 }

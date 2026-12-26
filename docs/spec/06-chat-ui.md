@@ -59,14 +59,26 @@ of spec 03 later: each reply can carry a card rendered as a thread item.
   the assistant's replies as chat bubbles; the run status (Waiting for
   connection, Listening, Processing, Speaking) shows as a transient line,
   and errors appear in the thread.
-- Input bar at the bottom: hold-to-talk button and the text field with a
-  send action.
+- Input bar at the bottom: talk button (tap-to-talk and hold-to-talk, issue
+  #38) and the text field with a send action.
 - Cancel lives on the in-progress message bubbles (pending user messages and
-  a playing reply), not in a separate button, and the hold button must not
+  a playing reply), not in a separate button, and the talk button must not
   move while a gesture is in progress — the milestone 2 lesson.
 
 ## Behaviour
 
+- **Tap-to-talk and hold-to-talk** (issue #38, decision with the owner
+  2026-12-25). Finger down starts a voice run immediately. If the finger is
+  released before the 300 ms hold threshold, the run keeps listening in tap
+  mode: the on-device VAD (spec 01 § Assist pipeline, issue #37) sends the
+  end-of-speech byte after 2 s of silence, or surfaces NoSpeechDetected
+  after 5 s without speech. If the finger is still down at the threshold,
+  the gesture converts to push-to-talk: releasing the finger stops the audio
+  input as before. A second tap while a tap-mode run listens cancels it
+  (toggle off); the button label reads "Listening… (tap to stop)" in that
+  state. Cancel stays reachable on the in-progress bubbles in every active
+  state. Push-to-talk always remains available (spec 01 § Later: raise to
+  talk). The button is shared by the main screen and the assistant sheet.
 - Follow-up questions keep the HA `conversation_id` until the thread is
   cleared.
 - A run that waits for the connection shows "Waiting for connection…"; its

@@ -34,6 +34,12 @@ data class UiState(
      * while this is true.
      */
     val waitingForConnection: Boolean = false,
+    /**
+     * True while a voice run is active in tap mode: the finger was released
+     * before the hold threshold and the on-device VAD (issue #37) decides
+     * when speech ends. A second tap cancels the run (issue #38).
+     */
+    val tapModeActive: Boolean = false,
 )
 
 /**
@@ -111,6 +117,12 @@ class AppViewModel(
                 _uiState.update { it.copy(waitingForConnection = waiting) }
             }
         }
+        // Mirror the tap-mode flag of this screen's runs (issue #38).
+        viewModelScope.launch {
+            runHost.tapModeActive.collect { active ->
+                _uiState.update { it.copy(tapModeActive = active) }
+            }
+        }
     }
 
     fun showSettings() {
@@ -180,7 +192,13 @@ class AppViewModel(
             return AppViewModel(
                 store = store,
                 connection = HaConnections.process(context, store),
-                audioInputFactory = { AndroidAudioInput(context) },
+                // Wrap the platform microphone with the on-device VAD
+                // (issue #37): it ends the run on silence in tap mode
+                // (issue #38) and surfaces NoSpeechDetected after 5 s
+                // without speech. Push-to-talk still stops it on release.
+                audioInputFactory = {
+                    VadAudioInput(AndroidAudioInput(context), SileroVadDetector(context))
+                },
                 audioOutputFactory = { AndroidAudioOutput() },
             )
         }

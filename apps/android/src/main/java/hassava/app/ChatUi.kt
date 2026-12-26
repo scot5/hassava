@@ -39,6 +39,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * The chat thread list (spec 06), shared by the main app and the assistant
@@ -205,18 +206,39 @@ private fun BusyDots(color: Color) {
     }
 }
 
-/** A press-and-hold button: [onPress] on finger down, [onRelease] on finger up.
- * The callbacks are read through [rememberUpdatedState] so an ongoing gesture
- * always uses the latest lambdas without restarting the pointer input. */
+/**
+ * The hold threshold in milliseconds (issue #38): a finger released before
+ * this converts the gesture to tap mode (the VAD ends the run); a finger
+ * still down at this threshold is push-to-talk ([onRelease] on finger up).
+ */
+internal const val HOLD_THRESHOLD_MS = 300L
+
+/**
+ * A tap-to-talk / hold-to-talk button (issue #38). Finger down starts a
+ * voice run immediately via [onPress]. If the finger is released before
+ * [HOLD_THRESHOLD_MS], the run keeps listening in tap mode: the on-device
+ * VAD (issue #37) sends the end-of-speech byte after silence. If the finger
+ * is still down at the threshold, the gesture is push-to-talk: releasing
+ * calls [onRelease]. While a tap-mode run is active ([tapModeActive]), a
+ * second tap calls [onTapCancel] instead of starting a new run.
+ *
+ * The callbacks are read through [rememberUpdatedState] so an ongoing
+ * gesture always uses the latest lambdas without restarting the pointer
+ * input.
+ */
 @Composable
 internal fun HoldToTalkButton(
     label: String,
     onPress: () -> Boolean,
     onRelease: () -> Unit,
+    onTapCancel: () -> Unit,
+    tapModeActive: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val pressState by rememberUpdatedState(onPress)
     val releaseState by rememberUpdatedState(onRelease)
+    val tapCancelState by rememberUpdatedState(onTapCancel)
+    val tapModeState by rememberUpdatedState(tapModeActive)
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -225,13 +247,33 @@ internal fun HoldToTalkButton(
             .pointerInput(Unit) {
                 awaitEachGesture {
                     awaitFirstDown()
+                    // A second tap while a tap-mode run listens cancels it
+                    // (issue #38: toggle off).
+                    if (tapModeState) {
+                        tapCancelState()
+                        return@awaitEachGesture
+                    }
                     val started = pressState()
+                    if (!started) return@awaitEachGesture
+                    // Wait for either the finger to lift or the hold
+                    // threshold to elapse, whichever comes first.
+                    val released = withTimeoutOrNull(HOLD_THRESHOLD_MS) {
+                        waitForUpOrCancellation()
+                        true
+                    } == true
+                    if (released) {
+                        // Finger up before the threshold: tap mode. The VAD
+                        // ends the run; do not call onRelease.
+                        return@awaitEachGesture
+                    }
+                    // Finger still down at the threshold: push-to-talk.
+                    // Wait for the release, then stop the audio input.
                     try {
                         waitForUpOrCancellation()
                     } finally {
                         // Also on cancellation (for example the screen leaving
                         // composition): the microphone must not keep recording.
-                        if (started) releaseState()
+                        releaseState()
                     }
                 }
             },
