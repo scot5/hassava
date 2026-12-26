@@ -227,6 +227,7 @@ private fun TalkScreen(
                 },
                 onRelease = viewModel::stopTalking,
                 onTapCancel = viewModel::cancel,
+                onHoldThresholdCrossed = viewModel::onHoldThresholdCrossed,
                 tapModeActive = state.tapModeActive,
                 modifier = Modifier
                     .fillMaxWidth()

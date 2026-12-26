@@ -52,7 +52,38 @@ class VadAudioInput(
     @Volatile
     private var externalStopRequested = false
 
+    /**
+     * True in tap mode (issue #38): the VAD ends the run after
+     * [speechEndSilenceMs] of silence following speech. Set to false when
+     * the hold gesture crosses the threshold and converts to push-to-talk:
+     * recording then continues until release, as before issue #38, while
+     * speech detection stays active for the release-time NoSpeechDetected
+     * check. @Volatile because it is set from the UI thread while the flow
+     * collects on another.
+     */
+    @Volatile
+    var autoEndpointEnabled: Boolean = true
+
+    /** True once [start] has been called and the flow is collecting. */
+    @Volatile
+    private var flowStarted = false
+
+    private val closeLock = Any()
+    private var detectorClosed = false
+
+    /** Closes the detector exactly once, from either [start]'s finally or
+     * [stop] when the flow never started (issue #38 review). */
+    private fun closeDetector() {
+        synchronized(closeLock) {
+            if (!detectorClosed) {
+                detectorClosed = true
+                detector.close()
+            }
+        }
+    }
+
     override fun start(): Flow<ByteArray> = channelFlow {
+        flowStarted = true
         val state = VadState(
             detector,
             speechThreshold,
@@ -69,14 +100,20 @@ class VadAudioInput(
                     is VadState.Action.Send -> action.chunks.forEach { send(it) }
                     VadState.Action.Buffer -> Unit
                     VadState.Action.Stop -> {
-                        // Sustained silence after speech: stop the delegate,
-                        // which completes its flow and thereby this one. The
-                        // core then sends the end-of-speech byte. The done
-                        // flag makes this terminal: a chunk already queued by
-                        // the recorder is never forwarded.
-                        done = true
-                        delegate.stop()
-                        return@collect
+                        if (autoEndpointEnabled) {
+                            // Sustained silence after speech in tap mode: stop
+                            // the delegate, which completes its flow and thereby
+                            // this one. The core then sends the end-of-speech
+                            // byte. The done flag makes this terminal: a chunk
+                            // already queued by the recorder is never forwarded.
+                            done = true
+                            delegate.stop()
+                            return@collect
+                        }
+                        // Push-to-talk mode (issue #38): silence after speech
+                        // does not end the run; recording continues until the
+                        // finger is released. Send the chunk and keep going.
+                        send(chunk)
                     }
                     VadState.Action.NoSpeech ->
                         throw HaException(HaError.NoSpeechDetected)
@@ -92,13 +129,18 @@ class VadAudioInput(
                 throw HaException(HaError.NoSpeechDetected)
             }
         } finally {
-            detector.close()
+            closeDetector()
         }
     }
 
     override fun stop() {
         externalStopRequested = true
         delegate.stop()
+        // The core calls [stop] in runVoice's finally even when cancellation
+        // arrived before stt-start, so [start] never ran and its finally
+        // never closes the detector (issue #38 review). Close it here when
+        // the flow never started; when it did, start's finally handles it.
+        if (!flowStarted) closeDetector()
     }
 
     private companion object {

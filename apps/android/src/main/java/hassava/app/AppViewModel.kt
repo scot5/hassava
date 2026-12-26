@@ -164,6 +164,10 @@ class AppViewModel(
 
     fun stopTalking() = runHost.stopTalking()
 
+    /** The hold gesture crossed the threshold (issue #38); the run mechanics
+     * live in [RunHost]. */
+    fun onHoldThresholdCrossed() = runHost.onHoldThresholdCrossed()
+
     /** Typed input (spec 06); the run mechanics live in [RunHost]. */
     fun sendTyped(text: String): Boolean = runHost.sendTyped(text)
 

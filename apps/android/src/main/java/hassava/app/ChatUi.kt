@@ -233,9 +233,17 @@ internal const val HOLD_THRESHOLD_MS = 300L
  * voice run immediately via [onPress]. If the finger is released before
  * [HOLD_THRESHOLD_MS], the run keeps listening in tap mode: the on-device
  * VAD (issue #37) sends the end-of-speech byte after silence. If the finger
- * is still down at the threshold, the gesture is push-to-talk: releasing
- * calls [onRelease]. While a tap-mode run is active ([tapModeActive]), a
- * second tap calls [onTapCancel] instead of starting a new run.
+ * is still down at the threshold, [onHoldThresholdCrossed] fires and the
+ * gesture is push-to-talk: releasing calls [onRelease]. While a tap-mode
+ * run is listening ([tapModeActive]), a second tap calls [onTapCancel]
+ * instead of starting a new run.
+ *
+ * The threshold wait sits inside the cleanup guard: leaving composition or
+ * a cancelled gesture during the first 300 ms still calls [onRelease], so
+ * the microphone never keeps recording after the button disappears (issue
+ * #38 review). A gesture cancellation (the pointer leaving the button) is
+ * distinguished from a short release: only an actual pointer-up within the
+ * threshold enters tap mode.
  *
  * The callbacks are read through [rememberUpdatedState] so an ongoing
  * gesture always uses the latest lambdas without restarting the pointer
@@ -247,12 +255,14 @@ internal fun HoldToTalkButton(
     onPress: () -> Boolean,
     onRelease: () -> Unit,
     onTapCancel: () -> Unit,
+    onHoldThresholdCrossed: () -> Unit,
     tapModeActive: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val pressState by rememberUpdatedState(onPress)
     val releaseState by rememberUpdatedState(onRelease)
     val tapCancelState by rememberUpdatedState(onTapCancel)
+    val holdThresholdState by rememberUpdatedState(onHoldThresholdCrossed)
     val tapModeState by rememberUpdatedState(tapModeActive)
     Box(
         modifier = modifier
@@ -270,25 +280,42 @@ internal fun HoldToTalkButton(
                     }
                     val started = pressState()
                     if (!started) return@awaitEachGesture
-                    // Wait for either the finger to lift or the hold
-                    // threshold to elapse, whichever comes first.
-                    val released = withTimeoutOrNull(HOLD_THRESHOLD_MS) {
-                        waitForUpOrCancellation()
-                        true
-                    } == true
-                    if (released) {
-                        // Finger up before the threshold: tap mode. The VAD
-                        // ends the run; do not call onRelease.
-                        return@awaitEachGesture
-                    }
-                    // Finger still down at the threshold: push-to-talk.
-                    // Wait for the release, then stop the audio input.
+                    // True only on a confirmed short release (pointer up
+                    // within the threshold): tap mode, where the VAD ends
+                    // the run and onRelease must not fire.
+                    var tapMode = false
                     try {
+                        var released = false
+                        var gestureCancelled = false
+                        withTimeoutOrNull(HOLD_THRESHOLD_MS) {
+                            val change = waitForUpOrCancellation()
+                            if (change != null) released = true
+                            else gestureCancelled = true
+                        }
+                        if (released) {
+                            // Finger up before the threshold: tap mode. The
+                            // VAD ends the run; do not call onRelease.
+                            tapMode = true
+                            return@awaitEachGesture
+                        }
+                        if (gestureCancelled) {
+                            // The pointer left the button before the
+                            // threshold: not a tap. The finally block calls
+                            // onRelease to stop the microphone.
+                            return@awaitEachGesture
+                        }
+                        // Finger still down at the threshold: push-to-talk.
+                        // Disable VAD auto-endpointing, then wait for the
+                        // release.
+                        holdThresholdState()
                         waitForUpOrCancellation()
                     } finally {
-                        // Also on cancellation (for example the screen leaving
-                        // composition): the microphone must not keep recording.
-                        releaseState()
+                        // On cancellation (for example the screen leaving
+                        // composition), on a cancelled gesture, and after a
+                        // completed hold: the microphone must not keep
+                        // recording. Only a confirmed short release (tap
+                        // mode) skips this.
+                        if (!tapMode) releaseState()
                     }
                 }
             },

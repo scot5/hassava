@@ -187,6 +187,48 @@ class VadAudioInputTest {
         assertEquals((0 until 24).toList(), received.chunkIndices(), "chunks in order")
         assertTrue(delegate.stopped)
     }
+
+    @Test
+    fun autoEndpointDisabledKeepsRecordingThroughSilence() = runTest {
+        // Push-to-talk mode (issue #38 review): the gesture crossed the hold
+        // threshold, so automatic silence endpointing is disabled. Speech
+        // followed by silence must not end the run; recording continues
+        // until stop() is called.
+        val probabilities = List(5) { 0.9f } + List(30) { 0.1f }
+        val detector = FakeVadDetector(probabilities)
+        val delegate = DelayedChunkedAudioInput()
+        val input = VadAudioInput(delegate, detector)
+        input.autoEndpointEnabled = false
+
+        val received = mutableListOf<ByteArray>()
+        val collectJob = async { input.start().collect { received.add(it) } }
+        // Let speech (5 chunks) and 25 chunks of silence through: 30 chunks
+        // at 100 ms each = 3 s, well past the 2 s silence window that would
+        // normally end the run.
+        advanceTimeBy(3_100)
+        input.stop()
+        collectJob.await()
+
+        assertTrue(received.size >= 30, "silence does not end the run in push-to-talk mode")
+        assertTrue(delegate.stopped)
+        assertTrue(detector.closed, "detector is closed after stop")
+    }
+
+    @Test
+    fun stopBeforeStartClosesDetector() = runTest {
+        // Issue #38 review: the core calls stop() in runVoice's finally even
+        // when cancellation arrived before stt-start, so start() never ran.
+        // The detector must still be closed to avoid leaking the TFLite
+        // interpreter.
+        val detector = FakeVadDetector(List(10) { 0.1f })
+        val delegate = FakeChunkedAudioInput()
+        val input = VadAudioInput(delegate, detector)
+
+        input.stop()
+
+        assertTrue(detector.closed, "detector is closed when stop precedes start")
+        assertTrue(delegate.stopped)
+    }
 }
 
 /** Extracts the chunk index (first byte) from each received chunk. */

@@ -109,6 +109,10 @@ class AssistantViewModel(
 
     fun stopTalking() = runHost.stopTalking()
 
+    /** The hold gesture crossed the threshold (issue #38); the run mechanics
+     * live in [RunHost]. */
+    fun onHoldThresholdCrossed() = runHost.onHoldThresholdCrossed()
+
     /** Cancel (spec 01, issue #30); the run mechanics live in [RunHost]. */
     fun cancel() = runHost.cancel()
 

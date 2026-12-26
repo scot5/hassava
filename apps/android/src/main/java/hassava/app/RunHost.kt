@@ -121,6 +121,7 @@ class RunHost(
         // is marked, so an old reply cannot offer a control that cancels a
         // newer run (issue #30).
         scope.launch {
+            var previousStatus: AssistStatus? = null
             connection.state.collect { state ->
                 if (state.status == AssistStatus.LISTENING ||
                     state.status == AssistStatus.PROCESSING ||
@@ -128,6 +129,17 @@ class RunHost(
                 ) {
                     clearWaiting()
                 }
+                // Tap mode ends when the run leaves LISTENING: the VAD sent
+                // the end-of-speech byte and the core moved to PROCESSING.
+                // From then on a new press interrupts the reply instead of
+                // toggle-cancelling (issue #38 review; spec 06: starting to
+                // talk while a reply plays stops playback).
+                if (previousStatus == AssistStatus.LISTENING &&
+                    state.status != AssistStatus.LISTENING
+                ) {
+                    _tapModeActive.value = false
+                }
+                previousStatus = state.status
                 chatThread.setReplyPlaying(
                     activeReplyId,
                     state.status == AssistStatus.SPEAKING,
@@ -227,9 +239,14 @@ class RunHost(
                 // event still loses its cancel button. Scoped to this run's
                 // own bubble, so a retiring run cannot touch a newer run's.
                 finishBubble(bubbleId)
-                if (currentInput === input) currentInput = null
+                if (currentInput === input) {
+                    currentInput = null
+                    // Only the owning run clears the tap-mode flag, so a
+                    // retiring collector cannot clear a replacement run's
+                    // state (issue #38 review).
+                    _tapModeActive.value = false
+                }
                 if (waitingRunToken === token) clearWaiting()
-                _tapModeActive.value = false
             }
         }
         return true
@@ -240,6 +257,17 @@ class RunHost(
         // stop the audio input and leave tap mode (issue #38).
         _tapModeActive.value = false
         currentInput?.stop()
+    }
+
+    /**
+     * The hold gesture crossed the threshold and converted to push-to-talk
+     * (issue #38). Disable the VAD's automatic silence endpointing on the
+     * current input so recording continues until release, as before issue
+     * #38; speech detection stays active for the release-time
+     * NoSpeechDetected check (spec 06).
+     */
+    fun onHoldThresholdCrossed() {
+        (currentInput as? VadAudioInput)?.autoEndpointEnabled = false
     }
 
     /**
