@@ -54,7 +54,8 @@ internal val DISMISS_DRAG_THRESHOLD = 120.dp
  * bottom sheet over the current app with the session's chat thread, the run
  * status and a hold-to-talk button — no settings, clear or typed input. When
  * hassava is not configured yet, or the microphone permission is missing, the
- * sheet says so and offers to open the main app.
+ * sheet says so and offers to open the main app. A saved ws:// profile shows
+ * its cleartext warning here too (spec 01), as on the main screen.
  *
  * The handle at the top is draggable: dragging the sheet down past
  * [DISMISS_DRAG_THRESHOLD] dismisses the session ([onDismiss]); below the
@@ -151,6 +152,16 @@ internal fun AssistantSheet(
                     }
                 }
             } else {
+                // The cleartext-transport warning of the saved profile
+                // (spec 01: ws:// is allowed only with a warning), as on
+                // the main screen.
+                state.warning?.let {
+                    Text(
+                        text = it,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(vertical = 4.dp),
+                    )
+                }
                 ThreadList(
                     thread = state.thread,
                     onCancel = viewModel::cancel,

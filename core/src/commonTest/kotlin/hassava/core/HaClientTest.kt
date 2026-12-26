@@ -240,6 +240,42 @@ class HaClientTest {
     }
 
     @Test
+    fun cancelWithOwnerRetiresOnlyThatOwnersRun() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        val ownerA = Any()
+        val ownerB = Any()
+        val jobA = launch { client.runTyped("First command", owner = ownerA).collect {} }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        // A second run from another owner retires the first (one run at a
+        // time, spec 01); its collector ends on the closed channel.
+        val jobB = launch { client.runTyped("Second command", owner = ownerB).collect {} }
+        awaitUntil { transport.sentTexts().count { it.contains("assist_pipeline/run") } >= 2 }
+        val idB = lastRunCommand(transport)["id"]!!.jsonPrimitive.intOrNull!!
+        jobA.join()
+        awaitUntil { client.state.value.status == AssistStatus.PROCESSING }
+
+        fun unsubscribedRunIds(): List<Int> = transport.sentTexts()
+            .filter { it.contains("unsubscribe_events") }
+            .map {
+                Json.parseToJsonElement(it).jsonObject["subscription"]!!.jsonPrimitive.intOrNull!!
+            }
+
+        // Cancelling with the first owner's token retires nothing: the
+        // current run belongs to the second owner (issue #33).
+        client.cancelActiveRun(ownerA)
+        runCurrent()
+        assertEquals(AssistStatus.PROCESSING, client.state.value.status)
+        assertTrue(idB !in unsubscribedRunIds())
+
+        // Cancelling with the second owner's token retires its run.
+        client.cancelActiveRun(ownerB)
+        jobB.join()
+        awaitUntil { idB in unsubscribedRunIds() }
+        awaitUntil { client.state.value.status == AssistStatus.IDLE }
+    }
+
+    @Test
     fun stopFinishesActiveRunCollectors() = runTest {
         val factory = FakeTransportFactory()
         val (client, transport) = connectClient(factory)

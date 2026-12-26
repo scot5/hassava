@@ -26,7 +26,9 @@ import kotlin.test.assertTrue
 /**
  * Tests for the assistant sheet (issue #33): the sheet and the main app share
  * one HA connection but keep fully separate session threads and conversation
- * ids, and the sheet reports when hassava is not configured.
+ * ids, the sheet reports when hassava is not configured, the waiting slot and
+ * cancellation are scoped across the two screens (CodeRabbit review of PR
+ * #36), and hiding the sheet counts as closing (owner decision 2026-12-25).
  */
 class AssistantViewModelTest {
 
@@ -165,6 +167,122 @@ class AssistantViewModelTest {
         )
     }
 
+    @Test
+    fun sheetShowsCleartextWarningForLocalWsProfile() = runSheetTest { factory, sheet, main ->
+        // http://ha.local normalizes to ws://ha.local: local, so spec 01
+        // allows it only with a warning — the sheet must show it too.
+        connect(main, factory)
+        assertTrue(sheet.uiState.value.configured)
+        assertTrue(sheet.uiState.value.warning?.contains("clear text") == true)
+    }
+
+    @Test
+    fun sheetShowsNoWarningForWssProfile() = runSheetTest { factory, sheet, main ->
+        main.saveSettings("https://ha.example.com", "TOKEN")
+        runCurrent()
+        val transport = factory.transports.last()
+        transport.serverSends("""{"type":"auth_required","ha_version":"2026.1.0"}""")
+        runCurrent()
+        transport.serverSends("""{"type":"auth_ok","ha_version":"2026.1.0"}""")
+        runCurrent()
+        assertTrue(sheet.uiState.value.configured)
+        assertEquals(null, sheet.uiState.value.warning)
+    }
+
+    @Test
+    fun hiddenSheetRetractsItsRunAndStartsFreshNextTime() = runSheetTest { factory, sheet, main ->
+        val transport = connect(main, factory)
+
+        // The sheet runs a voice command.
+        assertTrue(sheet.startTalking())
+        runCurrent()
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id = runCommandId(transport)
+        assertEquals(AssistStatus.LISTENING, sheet.uiState.value.status)
+
+        // Hiding counts as closing (spec 06, owner decision 2026-12-25): the
+        // run is retracted through the core and the thread is deleted.
+        sheet.onHidden()
+        runCurrent()
+        awaitUntil { transport.sentTexts().any { it.contains("unsubscribe_events") } }
+        val unsubscribe = Json.parseToJsonElement(
+            transport.sentTexts().last { it.contains("unsubscribe_events") },
+        ).jsonObject
+        assertEquals(id, unsubscribe["subscription"]?.jsonPrimitive?.intOrNull)
+        assertEquals(AssistStatus.IDLE, sheet.uiState.value.status)
+        assertTrue(sheet.uiState.value.thread.isEmpty())
+        // The main app still holds the connection: it stays up.
+        assertEquals(1, factory.transports.size)
+
+        // The next showing starts a fresh thread on the same connection.
+        sheet.onShown()
+        runCurrent()
+        assertTrue(sheet.uiState.value.configured)
+        assertTrue(sheet.uiState.value.thread.isEmpty())
+        assertEquals(1, factory.transports.size)
+    }
+
+    @Test
+    fun mainClearDoesNotCancelTheSheetsRun() = runSheetTest { factory, sheet, main ->
+        val transport = connect(main, factory)
+
+        assertTrue(sheet.startTalking())
+        runCurrent()
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id = runCommandId(transport)
+
+        // Clear on the main app retracts only the main app's own run
+        // (spec 06): the sheet's run keeps going.
+        main.clearThread()
+        runCurrent()
+        assertEquals(AssistStatus.LISTENING, sheet.uiState.value.status)
+        assertTrue(transport.sentTexts().none { it.contains("unsubscribe_events") })
+
+        // Cancel on the sheet retracts the sheet's own run.
+        sheet.cancel()
+        runCurrent()
+        awaitUntil { transport.sentTexts().any { it.contains("unsubscribe_events") } }
+        val unsubscribe = Json.parseToJsonElement(
+            transport.sentTexts().last { it.contains("unsubscribe_events") },
+        ).jsonObject
+        assertEquals(id, unsubscribe["subscription"]?.jsonPrimitive?.intOrNull)
+    }
+
+    @Test
+    fun waitingSlotIsSharedAcrossScreens() = runSheetTest { factory, sheet, main ->
+        connect(main, factory)
+        factory.online = false
+        factory.transports.last().close()
+        runCurrent()
+        assertEquals(AssistStatus.ERROR, main.uiState.value.status)
+
+        // The main app's typed run waits for the connection...
+        assertTrue(main.sendTyped("Turn off the lights"))
+        runCurrent()
+        assertTrue(main.uiState.value.waitingForConnection)
+
+        // ...so the sheet's submissions are refused (spec 06: at most one
+        // run waits at a time, across both screens).
+        assertFalse(sheet.startTalking())
+
+        // Once the main app retracts its waiting run, the sheet can submit.
+        main.cancel()
+        runCurrent()
+        assertTrue(sheet.startTalking())
+        runCurrent()
+        assertTrue(sheet.uiState.value.waitingForConnection)
+
+        // The connection recovers: the sheet's run dispatches, the main
+        // app's cancelled run never does. Recovering also lets the test
+        // end: a down connection retries forever and runTest would wait
+        // for the reconnect loop.
+        val transport = recoverConnection(factory)
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        runCurrent()
+        assertFalse(sheet.uiState.value.waitingForConnection)
+        assertEquals(1, transport.sentTexts().count { it.contains("assist_pipeline/run") })
+    }
+
     /** Runs [block] with both screens on one shared connection (issue #33). */
     private fun runSheetTest(
         block: suspend TestScope.(factory: FakeTransportFactory, sheet: AssistantViewModel, main: AppViewModel) -> Unit,
@@ -193,6 +311,7 @@ class AssistantViewModelTest {
                 audioOutputFactory = { FakeAudioOutput() },
             )
             val sheet = AssistantViewModel(
+                store = store,
                 connection = connection,
                 audioInputFactory = { FakeAudioInput() },
                 audioOutputFactory = { FakeAudioOutput() },
@@ -216,6 +335,22 @@ class AssistantViewModelTest {
         transport.serverSends("""{"type":"auth_ok","ha_version":"2026.1.0"}""")
         runCurrent()
         assertEquals(AssistStatus.IDLE, main.uiState.value.status)
+        return transport
+    }
+
+    /** Brings the connection back and drives the new socket through auth. */
+    private suspend fun TestScope.recoverConnection(
+        factory: FakeTransportFactory,
+    ): FakeTransport {
+        factory.online = true
+        val count = factory.transports.size
+        // The reconnect backoff starts at 1s and doubles to at most 30s.
+        awaitUntil { factory.transports.size > count }
+        val transport = factory.transports.last()
+        transport.serverSends("""{"type":"auth_required","ha_version":"2026.1.0"}""")
+        runCurrent()
+        transport.serverSends("""{"type":"auth_ok","ha_version":"2026.1.0"}""")
+        runCurrent()
         return transport
     }
 

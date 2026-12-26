@@ -33,15 +33,24 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
  *
  * The session hosts its own [AssistantViewModel], whose thread is separate
  * from the main app's thread; both run through the shared [HaConnection].
+ * Hiding the sheet (Back, Home) counts as closing (spec 06, owner decision
+ * 2026-12-25): the session retracts its own run, deletes its thread and
+ * releases its hold on the shared connection, so a hidden session never
+ * dispatches a command.
  */
 class AssistantSession(context: Context) : VoiceInteractionSession(context) {
 
     private val owner = SessionOwner()
-    private lateinit var viewModel: AssistantViewModel
+    private var viewModel: AssistantViewModel? = null
+    /** True once [onCreate] ran; without it [onDestroy] must not send
+     * ON_DESTROY (the lifecycle is still INITIALIZED and rejects the
+     * transition). */
+    private var created = false
 
     override fun onCreate() {
         super.onCreate()
         owner.attach()
+        created = true
         viewModel = ViewModelProvider(owner, object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T =
@@ -66,6 +75,7 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context) {
     }
 
     override fun onCreateContentView(): View {
+        val vm = viewModel ?: error("onCreateContentView before onCreate")
         return ComposeView(context).apply {
             setViewTreeLifecycleOwner(owner)
             setViewTreeSavedStateRegistryOwner(owner)
@@ -73,7 +83,7 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context) {
             setContent {
                 HassavaTheme {
                     AssistantSheet(
-                        viewModel = viewModel,
+                        viewModel = vm,
                         onOpenMainApp = { openMainApp() },
                         onDismiss = { finish() },
                     )
@@ -86,16 +96,28 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context) {
         super.onShow(args, source)
         owner.handleLifecycleEvent(Lifecycle.Event.ON_START)
         owner.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        // Re-showing after a hide holds the connection again (spec 06:
+        // hiding counts as closing).
+        viewModel?.onShown()
     }
 
     override fun onHide() {
         owner.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
         owner.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+        // Hiding counts as closing (spec 06, owner decision 2026-12-25):
+        // retract this session's run, delete its thread and release its
+        // hold on the shared connection.
+        viewModel?.onHidden()
         super.onHide()
     }
 
     override fun onDestroy() {
-        owner.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        // Only when onCreate ran: a session destroyed before attachment is
+        // still INITIALIZED, and LifecycleRegistry rejects ON_DESTROY from
+        // there. Store cleanup and the superclass call always run.
+        if (created) {
+            owner.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        }
         // Clears the ViewModel, which retracts the session's own run and
         // releases its hold on the shared connection (issue #33).
         owner.viewModelStore.clear()

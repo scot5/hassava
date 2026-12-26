@@ -34,6 +34,13 @@ class RunHost(
     private val _waitingForConnection = MutableStateFlow(false)
 
     /**
+     * This screen's owner token, passed to every run so the core can retract
+     * only this screen's runs on cancel (issue #33: one screen must not
+     * cancel the other screen's run on the shared client).
+     */
+    private val runOwner = Any()
+
+    /**
      * True while an accepted run waits for the connection to recover: its
      * collector exists but the core has not registered the run yet, so
      * cancelActiveRun cannot retract it (issue #30).
@@ -134,7 +141,9 @@ class RunHost(
      * Admission guard shared by [startTalking] and [sendTyped] (spec 01):
      * refuses while disconnected, listening or processing; refuses when
      * another run holds admission (currentInput or typedRunPending) unless
-     * the state says SPEAKING, where a new press interrupts the reply.
+     * the state says SPEAKING, where a new press interrupts the reply;
+     * refuses while any screen's run waits for the connection (spec 06: at
+     * most one run waits at a time, across both screens).
      * Returns the client and current status when admitted, null when refused.
      */
     private fun admitRun(): Pair<HaClient, AssistStatus>? {
@@ -149,6 +158,7 @@ class RunHost(
         }
         if (currentInput != null && status != AssistStatus.SPEAKING) return null
         if (typedRunPending) return null
+        if (status == AssistStatus.ERROR && connection.hasWaitingRun()) return null
         return Pair(c, status)
     }
 
@@ -162,6 +172,13 @@ class RunHost(
      */
     fun startTalking(): Boolean {
         val (c, status) = admitRun() ?: return false
+        val token = Any()
+        // A run accepted while the connection is down takes the shared
+        // waiting slot before anything else changes, so the other screen is
+        // refused (spec 06: at most one run waits at a time, across both
+        // screens). admitRun already checked the slot; the reservation is
+        // repeated here so no state changes before it is held.
+        if (status == AssistStatus.ERROR && !connection.reserveWaitingRun(token)) return false
         val input = audioInputFactory()
         currentInput = input
         // The in-progress voice run is visible as a pending bubble right
@@ -171,7 +188,6 @@ class RunHost(
         activeReplyId = null
         chatThread.setReplyPlaying(null, false)
         val generation = threadGeneration
-        val token = Any()
         // A run accepted while the connection is down waits in the core's
         // awaitConnected, where cancelActiveRun cannot reach it yet: track it
         // so Cancel retracts the collector job and the run never dispatches
@@ -180,9 +196,10 @@ class RunHost(
         if (status == AssistStatus.ERROR) markWaiting(token)
         voiceRunJob = scope.launch {
             try {
-                c.runVoice(input, audioOutputFactory(), chatThread.conversationId).collect { event ->
-                    if (generation == threadGeneration) handleRunEvent(event, bubbleId)
-                }
+                c.runVoice(input, audioOutputFactory(), chatThread.conversationId, owner = runOwner)
+                    .collect { event ->
+                        if (generation == threadGeneration) handleRunEvent(event, bubbleId)
+                    }
             } catch (e: HaException) {
                 // Expected connection failures (for example login expired);
                 // the core state already carries the error.
@@ -216,9 +233,11 @@ class RunHost(
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return false
         val (c, status) = admitRun() ?: return false
+        val token = Any()
+        // Same shared waiting slot as [startTalking] (spec 06).
+        if (status == AssistStatus.ERROR && !connection.reserveWaitingRun(token)) return false
         typedRunPending = true
         val generation = threadGeneration
-        val token = Any()
         // The message appears in the thread immediately as a pending bubble
         // with a cancel button (issue #30).
         val bubbleId = chatThread.appendPendingUserMessage(trimmed, typed = true)
@@ -229,7 +248,7 @@ class RunHost(
         if (status == AssistStatus.ERROR) markWaiting(token)
         typedRunJob = scope.launch {
             try {
-                c.runTyped(trimmed, chatThread.conversationId).collect { event ->
+                c.runTyped(trimmed, chatThread.conversationId, owner = runOwner).collect { event ->
                     if (generation == threadGeneration) handleRunEvent(event, bubbleId)
                 }
             } catch (e: HaException) {
@@ -253,7 +272,9 @@ class RunHost(
      */
     fun clearThread() {
         resetThread()
-        connection.currentClient()?.cancelActiveRun()
+        // Scoped to this screen's owner token, so Clear never cancels the
+        // other screen's run on the shared client (issue #33).
+        connection.currentClient()?.cancelActiveRun(runOwner)
     }
 
     /**
@@ -289,7 +310,8 @@ class RunHost(
         voiceRunJob?.cancel()
         typedRunJob?.cancel()
         clearWaiting()
-        connection.currentClient()?.cancelActiveRun()
+        // Scoped to this screen's owner token (issue #33).
+        connection.currentClient()?.cancelActiveRun(runOwner)
     }
 
     /**
@@ -309,11 +331,13 @@ class RunHost(
         _waitingForConnection.value = true
     }
 
-    /** Clears the waiting flag; a no-op when no run waits (issue #30). */
+    /** Clears the waiting flag and releases the shared waiting slot; a no-op
+     * when no run waits (issue #30, spec 06). */
     private fun clearWaiting() {
-        if (waitingRunToken == null) return
+        val token = waitingRunToken ?: return
         waitingRunToken = null
         _waitingForConnection.value = false
+        connection.releaseWaitingRun(token)
     }
 
     /** Ends the bubble of the run behind [bubbleId]: the cancel button goes

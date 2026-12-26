@@ -69,6 +69,34 @@ class HaConnection(
     /** The current client for synchronous run admission, null when there is none. */
     fun currentClient(): HaClient? = current
 
+    /**
+     * Token of the run that waits for the connection, or null when no run
+     * waits. One slot shared by both screens (spec 06: at most one run waits
+     * at a time across the main app and the sheet), so a submission on one
+     * screen is refused while the other screen's run waits. Like the rest of
+     * the state it is confined to [scope]; the reservation functions are
+     * called synchronously from run admission on that same thread.
+     */
+    private var waitingRunToken: Any? = null
+
+    /** True while any screen's run waits for the connection. */
+    fun hasWaitingRun(): Boolean = waitingRunToken != null
+
+    /**
+     * Takes the shared waiting slot for [token]. Returns false when another
+     * screen's run already waits, so the submission is refused (spec 06).
+     */
+    fun reserveWaitingRun(token: Any): Boolean {
+        if (waitingRunToken != null) return false
+        waitingRunToken = token
+        return true
+    }
+
+    /** Releases the shared waiting slot held by [token]; a no-op otherwise. */
+    fun releaseWaitingRun(token: Any) {
+        if (waitingRunToken === token) waitingRunToken = null
+    }
+
     /** Opens the connection for one screen; the first screen starts it. */
     fun acquire() {
         scope.launch {

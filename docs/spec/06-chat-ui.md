@@ -35,7 +35,9 @@ of spec 03 later: each reply can carry a card rendered as a thread item.
 - **Waiting for the connection** (issue #30). A hold-to-talk press accepted
   while the connection is down waits the same way as a typed message. At most
   one run waits at a time: further submissions while one waits are refused,
-  so runs cannot pile up.
+  so runs cannot pile up. The waiting slot is shared by the main app and the
+  sheet (issue #33, CodeRabbit review of PR #36): while one screen's run
+  waits, the other screen's submissions are refused too.
 - **In-progress messages carry their own Cancel** (issue #30, decision with
   the owner 2026-12-25). A run in progress shows as a pending bubble in the
   thread with an animated "…" and a cancel button on the bubble — there is no
@@ -103,6 +105,16 @@ improvements come first (SPEC.md). Area: `app`.
   draggable — dragging the sheet down past a threshold (120 dp) dismisses
   the session, below it the sheet springs back. The sheet cannot be dragged
   up over the current app.
+- **Hiding counts as closing.** Back or Home hides the session without
+  destroying it (`VoiceInteractionSession`'s default back behavior calls
+  `hide`, not `finish`). Hiding retracts the session's own run, deletes its
+  thread and releases its hold on the shared connection, so a hidden session
+  never dispatches a command; the next invocation starts a fresh thread
+  (owner decision 2026-12-25, CodeRabbit review of PR #36).
+- **Insecure transport warning.** A saved `ws://` profile (local addresses
+  only, spec 01) shows its cleartext warning on the sheet as on the main
+  screen: the sheet must not authenticate over cleartext without the
+  warning ever being shown (CodeRabbit review of PR #36).
 - **Own session thread.** The sheet hosts its own session-only thread
   (`AssistantViewModel` with its own `ChatThread` and `RunHost`), separate
   from the main app's thread, with its own HA `conversation_id` (owner
@@ -114,7 +126,10 @@ improvements come first (SPEC.md). Area: `app`.
   first screen opens and stops when the last one closes. A settings change
   replaces the client and every screen starts a fresh thread. Starting a run
   from one screen retires the other screen's active run (spec 01: one run at
-  a time); a closing screen retracts only its own run.
+  a time); a closing screen retracts only its own run. Clear and Cancel
+  retract only the screen's own run too: runs carry their screen's owner
+  token and the core retires by that token (spec 01, CodeRabbit review of
+  PR #36).
 - **Not configured.** If no HA URL and token are stored, the sheet shows a
   warning and an action that opens the main app. If the microphone permission
   is missing, the sheet says so and offers the same action; the main app

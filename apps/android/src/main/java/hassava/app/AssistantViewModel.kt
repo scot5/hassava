@@ -6,6 +6,8 @@ import androidx.lifecycle.viewModelScope
 import hassava.core.AssistStatus
 import hassava.core.AudioInput
 import hassava.core.AudioOutput
+import hassava.core.HaConfig
+import hassava.core.SecureStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -16,6 +18,10 @@ import kotlinx.coroutines.launch
 data class AssistantUiState(
     /** False when the shared connection has no client: no valid HA profile is stored. */
     val configured: Boolean = false,
+    /** Cleartext-transport warning of the saved profile (spec 01: ws:// is
+     * allowed only for local addresses, with a warning), null when the
+     * profile is missing, invalid or encrypted. */
+    val warning: String? = null,
     val status: AssistStatus = AssistStatus.DISCONNECTED,
     val thread: List<ThreadItem> = emptyList(),
     val error: String? = null,
@@ -33,6 +39,7 @@ data class AssistantUiState(
  * Android wiring.
  */
 class AssistantViewModel(
+    private val store: SecureStore,
     private val connection: HaConnection,
     audioInputFactory: () -> AudioInput,
     audioOutputFactory: () -> AudioOutput,
@@ -53,15 +60,19 @@ class AssistantViewModel(
         viewModelScope,
     )
 
+    /** True while this session holds the shared connection (spec 06). */
+    private var connectionHeld = false
+
     init {
-        connection.acquire()
+        onShown()
         // Configured means: the shared connection has a client, so a valid
         // HA URL and token are stored (issue #33). Deriving it from the
         // connection keeps the flag correct when settings are saved while
-        // the sheet is open.
+        // the sheet is open; the same read picks up the transport warning.
         viewModelScope.launch {
             connection.client.collect { c ->
-                _uiState.update { it.copy(configured = c != null) }
+                val warning = if (c != null) loadWarning() else null
+                _uiState.update { it.copy(configured = c != null, warning = warning) }
             }
         }
         viewModelScope.launch {
@@ -94,12 +105,49 @@ class AssistantViewModel(
     /** Cancel (spec 01, issue #30); the run mechanics live in [RunHost]. */
     fun cancel() = runHost.cancel()
 
-    override fun onCleared() {
-        // Retract only this session's own run, then close this session's hold
-        // on the shared connection (issue #33).
+    /**
+     * The session shows the sheet: hold the shared connection (spec 06 §
+     * Assistant sheet). Idempotent, so the init call and the session's
+     * onShow do not double-count the hold.
+     */
+    fun onShown() {
+        if (connectionHeld) return
+        connectionHeld = true
+        connection.acquire()
+    }
+
+    /**
+     * The session hides the sheet. Hiding counts as closing (spec 06, owner
+     * decision 2026-12-25): retract this session's own run, delete the
+     * session thread and release the hold on the shared connection, so a
+     * hidden session never dispatches a command and the next invocation
+     * starts a fresh thread.
+     */
+    fun onHidden() {
         runHost.retractOwnRun()
+        runHost.resetThread()
+        if (!connectionHeld) return
+        connectionHeld = false
         connection.release()
+    }
+
+    override fun onCleared() {
+        // Backstop for a session destroyed without onHide (issue #33).
+        onHidden()
         super.onCleared()
+    }
+
+    /** The cleartext-transport warning of the saved profile (spec 01), null
+     * when the profile is missing, invalid or encrypted. */
+    private suspend fun loadWarning(): String? {
+        val url = store.get(ProfileKeys.URL)
+        val token = store.get(ProfileKeys.TOKEN)
+        if (url.isNullOrBlank() || token.isNullOrBlank()) return null
+        return try {
+            HaConfig(url, token).insecureWarning
+        } catch (e: IllegalArgumentException) {
+            null
+        }
     }
 
     companion object {
@@ -107,6 +155,7 @@ class AssistantViewModel(
         fun create(context: Context): AssistantViewModel {
             val store = AndroidSecureStore(context)
             return AssistantViewModel(
+                store = store,
                 connection = HaConnections.process(context, store),
                 audioInputFactory = { AndroidAudioInput(context) },
                 audioOutputFactory = { AndroidAudioOutput() },
