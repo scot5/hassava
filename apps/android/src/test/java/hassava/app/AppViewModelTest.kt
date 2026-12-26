@@ -114,6 +114,55 @@ class AppViewModelTest {
         )
     }
 
+    /** Tracks whether the test VAD detector was closed (issue #38 review). */
+    private var testDetectorClosed = false
+
+    @Test
+    fun cancelWaitingVoiceRunClosesDetector() = runVmTest(
+        audioInputFactory = {
+            testDetectorClosed = false
+            VadAudioInput(FakeAudioInput(), object : VadDetector {
+                override fun process(samples: ShortArray): Float = 0f
+                override fun reset() {}
+                override fun close() { testDetectorClosed = true }
+            })
+        },
+    ) { factory, vm ->
+        // Issue #38 review: a voice run cancelled while waiting for the
+        // connection never reaches the core's try/finally (awaitConnected
+        // sits before it), so the core never calls audioInput.stop().
+        // RunHost's collector finally must stop the input as a backstop,
+        // which closes the VAD detector.
+        connect(vm, factory)
+        dropConnection(vm, factory)
+
+        assertTrue(vm.startTalking())
+        runCurrent()
+        assertTrue(vm.uiState.value.waitingForConnection)
+        assertFalse(testDetectorClosed, "detector not closed while waiting")
+
+        // Cancel WITHOUT calling stopTalking() first: the run never
+        // reached the core, so only RunHost's backstop can close the
+        // detector.
+        vm.cancel()
+        runCurrent()
+
+        assertFalse(vm.uiState.value.waitingForConnection)
+        assertTrue(testDetectorClosed, "detector closed when waiting run is cancelled")
+
+        // Recover the connection so the reconnect loop stops and the test
+        // scheduler can idle; the cancelled run must never dispatch.
+        recoverConnection(factory)
+        advanceTimeBy(5_000)
+        runCurrent()
+        assertTrue(
+            factory.transports.all { t ->
+                t.sentTexts().none { it.contains("assist_pipeline/run") }
+            },
+            "a cancelled waiting voice run must never reach HA",
+        )
+    }
+
     @Test
     fun waitingTypedRunDispatchesWhenConnectionRecovers() = runVmTest { factory, vm ->
         connect(vm, factory)
