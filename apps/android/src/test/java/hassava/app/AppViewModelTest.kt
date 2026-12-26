@@ -3,10 +3,15 @@
 package hassava.app
 
 import hassava.core.AssistStatus
+import hassava.core.AudioInput
+import hassava.core.HaError
+import hassava.core.HaException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -311,8 +316,48 @@ class AppViewModelTest {
         assertFalse(vm.uiState.value.tapModeActive)
     }
 
+    @Test
+    fun noSpeechErrorAutoDismissesAfterFiveSeconds() = runVmTest(
+        audioInputFactory = { FakeNoSpeechAudioInput() },
+    ) { factory, vm ->
+        val transport = connect(vm, factory)
+
+        // Start a voice run; the audio input throws NoSpeechDetected once
+        // the core starts collecting audio (after stt-start).
+        assertTrue(vm.startTalking())
+        runCurrent()
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id = Json.parseToJsonElement(
+            transport.sentTexts().last { it.contains("assist_pipeline/run") },
+        ).jsonObject["id"]!!.jsonPrimitive.intOrNull!!
+        transport.serverSends("""{"id":$id,"type":"result","success":true,"result":null}""")
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-1","runner_data":{"stt_binary_handler_id":3,"timeout":60}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-start","data":{"engine":"stt.x"},"timestamp":"t"}}""",
+        )
+        runCurrent()
+
+        // The NoSpeechDetected error appears in the thread.
+        awaitUntil {
+            vm.uiState.value.thread.any {
+                it is ThreadItem.ErrorMessage && it.text == "No speech detected"
+            }
+        }
+
+        // After 5 seconds, the error dismisses itself (issue #38).
+        advanceTimeBy(5_000)
+        runCurrent()
+        assertTrue(
+            vm.uiState.value.thread.none { it is ThreadItem.ErrorMessage },
+            "No speech detected error auto-dismisses after 5 s",
+        )
+    }
+
     /** Runs [block] with the Main dispatcher on the test scheduler. */
     private fun runVmTest(
+        audioInputFactory: () -> AudioInput = { FakeAudioInput() },
         block: suspend TestScope.(factory: FakeTransportFactory, vm: AppViewModel) -> Unit,
     ) = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
@@ -335,7 +380,7 @@ class AppViewModelTest {
             val vm = AppViewModel(
                 store = store,
                 connection = connection,
-                audioInputFactory = { FakeAudioInput() },
+                audioInputFactory = audioInputFactory,
                 audioOutputFactory = { FakeAudioOutput() },
             )
             block(factory, vm)
@@ -391,5 +436,20 @@ class AppViewModelTest {
 private suspend fun awaitUntil(condition: () -> Boolean) {
     withTimeout(60_000) {
         while (!condition()) delay(1)
+    }
+}
+
+/**
+ * Microphone fake that throws [HaError.NoSpeechDetected] when collected,
+ * simulating the on-device VAD catching no speech (issue #38). Used to
+ * test the auto-dismiss of the "No speech detected" error.
+ */
+private class FakeNoSpeechAudioInput : AudioInput {
+    override fun start(): Flow<ByteArray> = flow {
+        throw HaException(HaError.NoSpeechDetected)
+    }
+
+    override fun stop() {
+        // No-op: nothing is recording.
     }
 }

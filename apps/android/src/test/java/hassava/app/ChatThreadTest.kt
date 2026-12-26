@@ -123,12 +123,36 @@ class ChatThreadTest {
     @Test
     fun appendError_addsToThread() = runTest {
         val thread = ChatThread()
-        thread.appendError("Pipeline failure")
+        val id = thread.appendError("Pipeline failure")
 
         val items = thread.items.value
         assertEquals(1, items.size)
         assertTrue(items[0] is ThreadItem.ErrorMessage)
         assertEquals("Pipeline failure", (items[0] as ThreadItem.ErrorMessage).text)
+        assertEquals(id, (items[0] as ThreadItem.ErrorMessage).id)
+    }
+
+    @Test
+    fun removeError_removesOnlyTheTargetError() = runTest {
+        val thread = ChatThread()
+        val first = thread.appendError("First error")
+        thread.appendError("Second error")
+
+        thread.removeError(first)
+
+        val items = thread.items.value
+        assertEquals(1, items.size)
+        assertEquals("Second error", (items[0] as ThreadItem.ErrorMessage).text)
+    }
+
+    @Test
+    fun removeError_ignoresUnknownId() = runTest {
+        val thread = ChatThread()
+        thread.appendError("Error")
+
+        thread.removeError(999)
+
+        assertEquals(1, thread.items.value.size)
     }
 
     @Test

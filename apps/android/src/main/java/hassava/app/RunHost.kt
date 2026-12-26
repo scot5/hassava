@@ -8,6 +8,7 @@ import hassava.core.HaException
 import hassava.core.PipelineEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -397,7 +398,15 @@ class RunHost(
             }
             is PipelineEvent.Failed -> {
                 finishBubble(bubbleId)
-                chatThread.appendError(event.message)
+                // "No speech detected" from the on-device VAD (issue #38)
+                // is transient: the user just talks again, so the error
+                // dismisses itself after a few seconds. All other errors
+                // stay in the thread.
+                if (event.code == NO_SPEECH_ERROR_CODE) {
+                    appendAutoDismissError(event.message)
+                } else {
+                    chatThread.appendError(event.message)
+                }
             }
             is PipelineEvent.ConnectionLost -> {
                 finishBubble(bubbleId)
@@ -406,5 +415,28 @@ class RunHost(
             is PipelineEvent.RunFinished -> finishBubble(bubbleId)
             else -> Unit
         }
+    }
+
+    /**
+     * Appends a transient error that dismisses itself after
+     * [NO_SPEECH_ERROR_DISMISS_MS] (issue #38): "No speech detected" from
+     * the on-device VAD is informational — the user just talks again — so
+     * it must not linger in the thread. The removal is scoped to the
+     * error's own id, so a cleared thread or a newer error is untouched.
+     */
+    private fun appendAutoDismissError(text: String) {
+        val errorId = chatThread.appendError(text)
+        scope.launch {
+            delay(NO_SPEECH_ERROR_DISMISS_MS)
+            chatThread.removeError(errorId)
+        }
+    }
+
+    private companion object {
+        /** How long a "No speech detected" error stays in the thread (issue #38). */
+        const val NO_SPEECH_ERROR_DISMISS_MS = 5000L
+
+        /** The PipelineEvent.Failed code the core uses for NoSpeechDetected. */
+        const val NO_SPEECH_ERROR_CODE = "no-speech-detected"
     }
 }

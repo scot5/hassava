@@ -34,7 +34,12 @@ sealed interface ThreadItem {
         val playing: Boolean = false,
     ) : ThreadItem
 
-    data class ErrorMessage(val text: String) : ThreadItem
+    /**
+     * An error surfaced in the thread. [id] allows targeted removal, for
+     * example the auto-dismiss of a transient "No speech detected" error
+     * (issue #38).
+     */
+    data class ErrorMessage(val id: Long, val text: String) : ThreadItem
 }
 
 /**
@@ -122,8 +127,16 @@ class ChatThread {
         }
     }
 
-    fun appendError(text: String) {
-        _items.update { it + ThreadItem.ErrorMessage(text) }
+    /** Appends an error bubble and returns its id, for targeted removal. */
+    fun appendError(text: String): Long {
+        val id = nextId++
+        _items.update { it + ThreadItem.ErrorMessage(id, text) }
+        return id
+    }
+
+    /** Removes the error bubble behind [id] (issue #38: auto-dismiss). */
+    fun removeError(id: Long) {
+        _items.update { items -> items.filterNot { it is ThreadItem.ErrorMessage && it.id == id } }
     }
 
     /** Records the conversation id from run-start, before the first reply. */

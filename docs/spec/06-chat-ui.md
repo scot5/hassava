@@ -81,7 +81,9 @@ of spec 03 later: each reply can carry a card rendered as a thread item.
   talk). The button is shared by the main screen and the assistant sheet.
   In push-to-talk mode, releasing the finger when the VAD detected no
   speech surfaces NoSpeechDetected locally — silence is never sent to HA
-  (issue #38 follow-up).
+  (issue #38 follow-up). The "No speech detected" error dismisses itself
+  from the thread after 5 seconds: it is transient, the user just talks
+  again. All other errors stay in the thread.
 - Follow-up questions keep the HA `conversation_id` until the thread is
   cleared.
 - A run that waits for the connection shows "Waiting for connection…"; its
