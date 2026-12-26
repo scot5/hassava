@@ -5,8 +5,11 @@ package hassava.app
 import hassava.core.AudioInput
 import hassava.core.HaError
 import hassava.core.HaException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
@@ -116,6 +119,51 @@ class VadAudioInputTest {
     }
 
     @Test
+    fun externalStopWithoutSpeechSurfacesNoSpeechDetected() = runTest {
+        // Push-to-talk release before any speech: the VAD caught no speech,
+        // so the wrapper throws NoSpeechDetected instead of sending silence
+        // to HA (issue #38).
+        val detector = FakeVadDetector(List(100) { 0.1f })
+        val delegate = DelayedChunkedAudioInput()
+        val input = VadAudioInput(delegate, detector)
+
+        val error = async {
+            assertFailsWith<HaException> {
+                input.start().collect { }
+            }
+        }
+        // Let a few silent chunks through, then release the finger.
+        advanceTimeBy(350)
+        input.stop()
+
+        val exception = error.await()
+        assertEquals(HaError.NoSpeechDetected, exception.error)
+        assertTrue(delegate.stopped)
+    }
+
+    @Test
+    fun externalStopAfterSpeechCompletesNormally() = runTest {
+        // Push-to-talk release after speech was detected: the flow completes
+        // normally (the core sends the end-of-speech byte), no error.
+        val detector = FakeVadDetector(List(5) { 0.9f } + List(100) { 0.1f })
+        val delegate = DelayedChunkedAudioInput()
+        val input = VadAudioInput(delegate, detector)
+
+        val received = mutableListOf<ByteArray>()
+        val collectJob = async {
+            input.start().collect { received.add(it) }
+        }
+        // Let the speech chunks through (5 chunks at 100ms each = 500ms),
+        // then release the finger.
+        advanceTimeBy(550)
+        input.stop()
+        collectJob.await()
+
+        assertTrue(received.isNotEmpty(), "speech chunks were sent")
+        assertTrue(delegate.stopped)
+    }
+
+    @Test
     fun silenceStopIsTerminalQueuedSpeechIsNotForwarded() = runTest {
         // Speech (5), then silence reaching the 20-chunk threshold at chunk
         // 24, then more speech (chunks 25-29) already buffered by the
@@ -177,6 +225,29 @@ private class FakeChunkedAudioInput : AudioInput {
         while (!stopped) {
             emit(ByteArray(3200) { if (it == 0) index.toByte() else 0 })
             index++
+        }
+    }
+
+    override fun stop() {
+        stopped = true
+    }
+}
+
+/**
+ * Fake microphone that delays 100 ms between chunks, so tests can call
+ * [stop] from outside while the flow is actively collecting (issue #38:
+ * external stop during push-to-talk). The first byte of each chunk is the
+ * chunk index.
+ */
+private class DelayedChunkedAudioInput : AudioInput {
+    var stopped = false
+
+    override fun start(): Flow<ByteArray> = flow {
+        var index = 0
+        while (!stopped) {
+            emit(ByteArray(3200) { if (it == 0) index.toByte() else 0 })
+            index++
+            delay(100)
         }
     }
 

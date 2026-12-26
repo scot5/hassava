@@ -8,8 +8,8 @@ import hassava.core.AssistStatus
  * status name, the hold-to-talk button passes "Hold to talk".
  *
  * When [tapModeActive] is true and the status is LISTENING, the label
- * becomes "Listening… (tap to stop)" so the user knows a second tap cancels
- * the run (issue #38).
+ * becomes "Listening… (tap to cancel)" so the user knows a second tap
+ * cancels the run (issue #38).
  *
  * Pure Kotlin, unit-testable on the JVM.
  */
@@ -18,7 +18,7 @@ internal fun statusText(
     idleLabel: String,
     tapModeActive: Boolean = false,
 ): String = when {
-    status == AssistStatus.LISTENING && tapModeActive -> "Listening… (tap to stop)"
+    status == AssistStatus.LISTENING && tapModeActive -> "Listening… (tap to cancel)"
     status == AssistStatus.LISTENING -> "Listening…"
     status == AssistStatus.PROCESSING -> "Processing…"
     status == AssistStatus.SPEAKING -> "Speaking…"

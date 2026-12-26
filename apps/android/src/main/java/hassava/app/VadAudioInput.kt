@@ -16,6 +16,10 @@ import kotlinx.coroutines.flow.channelFlow
  * - No speech started within [noSpeechTimeoutMs]: the wrapper throws
  *   [HaException] with [HaError.NoSpeechDetected]; the core surfaces it as
  *   the run's error. No audio chunks are sent in this case.
+ * - [stop] called externally (push-to-talk release, issue #38) before any
+ *   speech was detected: the wrapper throws [HaException] with
+ *   [HaError.NoSpeechDetected] after the delegate's flow completes, so
+ *   silence is never sent to HA.
  *
  * Chunks emitted before speech starts are buffered (up to the no-speech
  * timeout) and sent once speech is detected, so the opening words are not
@@ -37,6 +41,16 @@ class VadAudioInput(
     private val speechEndSilenceMs: Long = 2000,
     private val noSpeechTimeoutMs: Long = 5000,
 ) : AudioInput {
+
+    /**
+     * Set by [stop] when called externally (push-to-talk release, issue
+     * #38). After the delegate's flow completes, an external stop with no
+     * speech detected surfaces [HaError.NoSpeechDetected] locally instead
+     * of sending silence to HA. @Volatile because [stop] runs on the
+     * caller's thread while the flow collects on another.
+     */
+    @Volatile
+    private var externalStopRequested = false
 
     override fun start(): Flow<ByteArray> = channelFlow {
         val state = VadState(
@@ -68,12 +82,22 @@ class VadAudioInput(
                         throw HaException(HaError.NoSpeechDetected)
                 }
             }
+            // The delegate's flow completed. On an external stop (push-to-talk
+            // release) with no speech detected, surface NoSpeechDetected
+            // locally rather than sending silence to HA (issue #38). The
+            // VAD's own auto-stop (silence after speech) and no-speech
+            // timeout never reach this check: auto-stop had speech, and the
+            // timeout already threw inside the collect loop.
+            if (externalStopRequested && !state.hasDetectedSpeech) {
+                throw HaException(HaError.NoSpeechDetected)
+            }
         } finally {
             detector.close()
         }
     }
 
     override fun stop() {
+        externalStopRequested = true
         delegate.stop()
     }
 
@@ -99,6 +123,9 @@ private class VadState(
     private var speechStarted = false
     private var silentChunks = 0L
     private val preSpeechBuffer = mutableListOf<ByteArray>()
+
+    /** True once speech has been detected (issue #38: external stop check). */
+    val hasDetectedSpeech: Boolean get() = speechStarted
 
     /** What the flow builder should do with a processed chunk. */
     sealed interface Action {

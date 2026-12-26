@@ -75,10 +75,13 @@ of spec 03 later: each reply can carry a card rendered as a thread item.
   after 5 s without speech. If the finger is still down at the threshold,
   the gesture converts to push-to-talk: releasing the finger stops the audio
   input as before. A second tap while a tap-mode run listens cancels it
-  (toggle off); the button label reads "Listening… (tap to stop)" in that
+  (toggle off); the button label reads "Listening… (tap to cancel)" in that
   state. Cancel stays reachable on the in-progress bubbles in every active
   state. Push-to-talk always remains available (spec 01 § Later: raise to
   talk). The button is shared by the main screen and the assistant sheet.
+  In push-to-talk mode, releasing the finger when the VAD detected no
+  speech surfaces NoSpeechDetected locally — silence is never sent to HA
+  (issue #38 follow-up).
 - Follow-up questions keep the HA `conversation_id` until the thread is
   cleared.
 - A run that waits for the connection shows "Waiting for connection…"; its

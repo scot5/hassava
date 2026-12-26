@@ -24,11 +24,11 @@ class StatusTextTest {
     }
 
     @Test
-    fun tapModeListeningShowsTapToStop() {
+    fun tapModeListeningShowsTapToCancel() {
         // Issue #38: while a tap-mode run listens, the button label tells
         // the user a second tap cancels the run.
         assertEquals(
-            "Listening… (tap to stop)",
+            "Listening… (tap to cancel)",
             statusText(AssistStatus.LISTENING, "Hold to talk", tapModeActive = true),
         )
     }
