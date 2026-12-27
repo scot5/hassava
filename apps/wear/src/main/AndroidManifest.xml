@@ -3,10 +3,6 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <!-- Microphone foreground service while the assistant session is shown
-         (issue #48, mirrors the phone's spec 06 § Assistant sheet). -->
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
 
     <uses-feature android:name="android.hardware.type.watch" />
 
@@ -30,10 +26,21 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTask"
             android:taskAffinity="">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- Device assistant (issue #48): Wear OS offers the app as a
+                 device assistant through the ASSIST intent filter, not
+                 through VoiceInteractionService (verified on device
+                 2026-12-27, Pixel Watch 5: the VoiceInteractionService
+                 approach did not appear in the assistant setting; the
+                 probe app's ASSIST intent filter did — spec 00 D6). -->
+            <intent-filter>
+                <action android:name="android.intent.action.ASSIST" />
+                <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
 
@@ -50,25 +57,5 @@
                     android:pathPrefix="/hassava/config" />
             </intent-filter>
         </service>
-
-        <!-- Device assistant (issue #48): offered under the Wear OS device
-             assistant setting. Only the system can bind, behind the
-             signature-level permission. Mirrors the phone app (issue #33). -->
-        <service
-            android:name=".WearVoiceInteractionService"
-            android:exported="true"
-            android:permission="android.permission.BIND_VOICE_INTERACTION">
-            <intent-filter>
-                <action android:name="android.service.voice.VoiceInteractionService" />
-            </intent-filter>
-            <meta-data
-                android:name="android.voice_interaction"
-                android:resource="@xml/voice_interaction_service" />
-        </service>
-        <service
-            android:name=".WearAssistantSessionService"
-            android:exported="true"
-            android:permission="android.permission.BIND_VOICE_INTERACTION"
-            android:foregroundServiceType="microphone" />
     </application>
 </manifest>

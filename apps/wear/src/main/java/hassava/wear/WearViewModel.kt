@@ -14,6 +14,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -49,6 +50,9 @@ class WearViewModel(
     private val connection: WearHaConnection,
     private val audioInputFactory: () -> AudioInput,
     private val audioOutputFactory: () -> AudioOutput,
+    /** True when the microphone permission is granted; injected so the
+     * unit tests run on the JVM with fakes (issue #48). */
+    private val micPermissionGranted: () -> Boolean = { true },
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(WearUiState())
@@ -65,6 +69,14 @@ class WearViewModel(
 
     /** Token of the run waiting for the connection, or null. */
     private var waitingRunToken: Any? = null
+
+    /**
+     * The pending auto-listen of the current assistant invocation (issue
+     * #48), or null when no invocation waits for the connection. Cancelled
+     * on screen stop, so a hidden app never starts a run when the connection
+     * recovers.
+     */
+    private var autoListenJob: Job? = null
 
     init {
         refreshConfig()
@@ -119,8 +131,51 @@ class WearViewModel(
      * demand while the app is visible).
      */
     fun onScreenStop() {
+        // A hidden app never starts a run when the connection recovers
+        // (issue #48, mirrors the phone's issue #35).
+        autoListenJob?.cancel()
+        autoListenJob = null
         cancel()
         connection.release()
+    }
+
+    /**
+     * The system assistant gesture invoked the app (issue #48): the ACTIVITY
+     * was launched through the ASSIST intent (long-press of the hardware
+     * button, once the user picks hassava as the device assistant). Start a
+     * voice run right away instead of waiting for the hold-to-talk button,
+     * like the phone since #35.
+     *
+     * Auto-listen is skipped when no valid HA profile is stored or the
+     * microphone permission is missing. On a cold start the run starts once
+     * the connection leaves DISCONNECTED. One attempt only: while any run is
+     * active or a reply plays, admission refuses and the user talks via the
+     * button (spec 01: one run at a time).
+     */
+    fun onAssistantInvocation() {
+        autoListenJob?.cancel()
+        autoListenJob = viewModelScope.launch {
+            if (!hasValidProfile()) return@launch
+            if (!micPermissionGranted()) return@launch
+            connection.state.first { it.status != AssistStatus.DISCONNECTED }
+            // No interrupt: an invocation never cuts off a playing reply
+            // (spec 06, CodeRabbit review of PR #44). An explicit button
+            // press still interrupts.
+            startTalking(allowInterrupt = false)
+        }
+    }
+
+    /** True when a valid HA URL and token are stored (issue #48). */
+    private suspend fun hasValidProfile(): Boolean {
+        val url = store.get(ProfileKeys.URL)
+        val token = store.get(ProfileKeys.TOKEN)
+        if (url.isNullOrBlank() || token.isNullOrBlank()) return false
+        return try {
+            HaConfig(url, token)
+            true
+        } catch (e: IllegalArgumentException) {
+            false
+        }
     }
 
     /** Re-reads the stored profile and updates hasConfig and warning. */
@@ -147,8 +202,12 @@ class WearViewModel(
      * continues to the spoken reply. Pressing while a reply plays interrupts
      * it (spec 01); pressing while disconnected or while another run is
      * active is refused.
+     *
+     * [allowInterrupt] is false for auto-listen on assistant invocation
+     * (issue #48: never cuts off a playing reply) and true for an explicit
+     * button press.
      */
-    fun startTalking(): Boolean {
+    fun startTalking(allowInterrupt: Boolean = true): Boolean {
         val c = connection.currentClient() ?: return false
         val status = connection.state.value.status
         when (status) {
@@ -158,6 +217,7 @@ class WearViewModel(
             -> return false
             else -> Unit
         }
+        if (!allowInterrupt && status == AssistStatus.SPEAKING) return false
         if (currentInput != null && status != AssistStatus.SPEAKING) return false
         val token = Any()
         if (status == AssistStatus.ERROR) {
@@ -229,6 +289,12 @@ class WearViewModel(
                 connection = WearHaConnections.process(context, store),
                 audioInputFactory = { WearAudioInput(context) },
                 audioOutputFactory = { WearAudioOutput() },
+                micPermissionGranted = {
+                    androidx.core.content.ContextCompat.checkSelfPermission(
+                        context,
+                        android.Manifest.permission.RECORD_AUDIO,
+                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                },
             )
         }
     }

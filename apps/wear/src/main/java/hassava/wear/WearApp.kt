@@ -1,10 +1,7 @@
 package hassava.wear
 
 import android.Manifest
-import android.content.ActivityNotFoundException
-import android.content.Intent
 import android.content.pm.PackageManager
-import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -190,26 +187,6 @@ private fun TalkScreen(state: WearUiState, viewModel: WearViewModel) {
             ) {
                 Text("Cancel")
             }
-        }
-
-        // Device assistant hint (issue #48): explains the role and opens the
-        // system's voice input settings so the user can pick hassava.
-        Button(
-            onClick = {
-                try {
-                    context.startActivity(
-                        Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                    )
-                } catch (_: ActivityNotFoundException) {
-                    // Wear OS may not expose this settings screen; D5 on the
-                    // real watch records which intent works (spec 00).
-                }
-            },
-            modifier = Modifier.fillMaxWidth(),
-            colors = ButtonDefaults.secondaryButtonColors(),
-        ) {
-            Text("Set as device assistant")
         }
     }
 }

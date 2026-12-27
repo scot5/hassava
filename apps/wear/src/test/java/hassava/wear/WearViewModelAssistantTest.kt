@@ -1,0 +1,238 @@
+@file:OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+
+package hassava.wear
+
+import hassava.core.AssistStatus
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.intOrNull
+import org.junit.jupiter.api.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+/**
+ * Tests for the watch app's assistant invocation (issue #48): the ASSIST
+ * intent opens the main activity, which starts listening immediately through
+ * [WearViewModel.onAssistantInvocation]. Auto-listen is skipped without a
+ * profile or microphone permission, waits for a cold connection, refuses
+ * during an active run or playing reply, and is cancelled when the screen
+ * stops.
+ */
+class WearViewModelAssistantTest {
+
+    @Test
+    fun invocationStartsListeningImmediately() = runWearTest { factory, vm, store ->
+        val transport = connect(store, vm, factory)
+
+        // The system assistant gesture invokes the app (issue #48): a voice
+        // run starts right away, without a press on the hold-to-talk button.
+        vm.onAssistantInvocation()
+        runCurrent()
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        awaitUntil { vm.uiState.value.status == AssistStatus.LISTENING }
+    }
+
+    @Test
+    fun invocationWithoutProfileDoesNotListen() = runWearTest { factory, vm, _ ->
+        // No stored profile: no connection can come up, so auto-listen must
+        // not wait for one.
+        vm.onAssistantInvocation()
+        runCurrent()
+        assertFalse(vm.uiState.value.hasConfig)
+        assertEquals(AssistStatus.DISCONNECTED, vm.uiState.value.status)
+        assertTrue(factory.transports.isEmpty())
+    }
+
+    @Test
+    fun invocationWithoutMicPermissionDoesNotListen() =
+        runWearTest(micPermission = { false }) { factory, vm, store ->
+            val transport = connect(store, vm, factory)
+
+            vm.onAssistantInvocation()
+            runCurrent()
+            assertEquals(AssistStatus.IDLE, vm.uiState.value.status)
+            assertTrue(transport.sentTexts().none { it.contains("assist_pipeline/run") })
+        }
+
+    @Test
+    fun coldInvocationWaitsForTheConnection() = runWearTest { factory, vm, store ->
+        // Cold start: a profile is stored but the connection is still being
+        // established (no auth_ok yet, status DISCONNECTED).
+        store.putAll(mapOf(ProfileKeys.URL to "http://ha.local:8123", ProfileKeys.TOKEN to "TOKEN"))
+        vm.onScreenStart()
+        runCurrent()
+        val transport = factory.transports.last()
+        transport.serverSends("""{"type":"auth_required","ha_version":"2026.1.0"}""")
+        runCurrent()
+        assertEquals(AssistStatus.DISCONNECTED, vm.uiState.value.status)
+
+        // The invocation waits for the connection instead of starting a run
+        // that admission would refuse.
+        vm.onAssistantInvocation()
+        runCurrent()
+        assertTrue(transport.sentTexts().none { it.contains("assist_pipeline/run") })
+
+        // Authenticated: the run starts right away.
+        transport.serverSends("""{"type":"auth_ok","ha_version":"2026.1.0"}""")
+        runCurrent()
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        awaitUntil { vm.uiState.value.status == AssistStatus.LISTENING }
+    }
+
+    @Test
+    fun screenStopCancelsPendingAutoListen() = runWearTest { factory, vm, store ->
+        // Cold start with the invocation waiting for the connection.
+        store.putAll(mapOf(ProfileKeys.URL to "http://ha.local:8123", ProfileKeys.TOKEN to "TOKEN"))
+        vm.onScreenStart()
+        runCurrent()
+        val transport = factory.transports.last()
+        transport.serverSends("""{"type":"auth_required","ha_version":"2026.1.0"}""")
+        runCurrent()
+        vm.onAssistantInvocation()
+        runCurrent()
+
+        // The screen stops: the pending auto-listen is cancelled, so the
+        // recovering connection never starts a run and a hidden app never
+        // dispatches a command.
+        vm.onScreenStop()
+        transport.serverSends("""{"type":"auth_ok","ha_version":"2026.1.0"}""")
+        runCurrent()
+        runCurrent()
+        assertTrue(transport.sentTexts().none { it.contains("assist_pipeline/run") })
+    }
+
+    @Test
+    fun invocationDuringActiveRunDoesNotListen() = runWearTest { factory, vm, store ->
+        val transport = connect(store, vm, factory)
+
+        // The app is mid-run (spec 01: one run at a time).
+        assertTrue(vm.startTalking())
+        runCurrent()
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        awaitUntil { vm.uiState.value.status == AssistStatus.LISTENING }
+
+        // The invocation does not start a second run; admission refuses.
+        vm.onAssistantInvocation()
+        runCurrent()
+        assertEquals(1, transport.sentTexts().count { it.contains("assist_pipeline/run") })
+        vm.cancel()
+        runCurrent()
+    }
+
+    @Test
+    fun invocationDuringPlayingReplyDoesNotListen() = runWearTest { factory, vm, store ->
+        val transport = connect(store, vm, factory)
+
+        // The app's run reached the spoken reply (SPEAKING).
+        assertTrue(vm.startTalking())
+        runCurrent()
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id = runCommandId(transport)
+        transport.serverSends("""{"id":$id,"type":"result","success":true,"result":null}""")
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv"},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-start","data":{"engine":"stt.x"},"timestamp":"t"}}""",
+        )
+        runCurrent()
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-end","data":{"stt_output":{"text":"What time is it"}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"intent-end","data":{"intent_output":{"response":{"speech":{"plain":{"speech":"It is noon"}}},"conversation_id":"conv","continue_conversation":false}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"tts-end","data":{"tts_output":{"url":"/api/tts_proxy/reply.mp3","mime_type":"audio/mpeg"}},"timestamp":"t"}}""",
+        )
+        awaitUntil { vm.uiState.value.status == AssistStatus.SPEAKING }
+
+        // The invocation must not cut off the reply: auto-listen refuses at
+        // SPEAKING (issue #48, mirrors the phone's CodeRabbit review of
+        // PR #44).
+        vm.onAssistantInvocation()
+        runCurrent()
+        assertEquals(1, transport.sentTexts().count { it.contains("assist_pipeline/run") })
+        assertEquals(AssistStatus.SPEAKING, vm.uiState.value.status)
+
+        // An explicit button press still interrupts (spec 01).
+        assertTrue(vm.startTalking())
+        runCurrent()
+        vm.cancel()
+        runCurrent()
+    }
+
+    /** Runs [block] with the ViewModel on a shared test connection. */
+    private fun runWearTest(
+        micPermission: () -> Boolean = { true },
+        block: suspend TestScope.(factory: FakeTransportFactory, vm: WearViewModel, store: FakeStore) -> Unit,
+    ) = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val factory = FakeTransportFactory()
+            val store = FakeStore()
+            val connectionScope = CoroutineScope(
+                SupervisorJob() + StandardTestDispatcher(testScheduler),
+            )
+            val connection = WearHaConnection(
+                store = store,
+                transportFactory = { factory },
+                clientInfoProvider = { null },
+                scope = connectionScope,
+            )
+            val vm = WearViewModel(
+                store = store,
+                connection = connection,
+                audioInputFactory = { FakeAudioInput() },
+                audioOutputFactory = { FakeAudioOutput() },
+                micPermissionGranted = micPermission,
+            )
+            block(factory, vm, store)
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    /** Stores a profile and drives the fake server through auth. */
+    private suspend fun TestScope.connect(
+        store: FakeStore,
+        vm: WearViewModel,
+        factory: FakeTransportFactory,
+    ): FakeTransport {
+        store.putAll(mapOf(ProfileKeys.URL to "http://ha.local:8123", ProfileKeys.TOKEN to "TOKEN"))
+        vm.onScreenStart()
+        runCurrent()
+        val transport = factory.transports.last()
+        transport.serverSends("""{"type":"auth_required","ha_version":"2026.1.0"}""")
+        runCurrent()
+        transport.serverSends("""{"type":"auth_ok","ha_version":"2026.1.0"}""")
+        runCurrent()
+        assertEquals(AssistStatus.IDLE, vm.uiState.value.status)
+        return transport
+    }
+
+    /** The command id of the most recent assist_pipeline/run on the wire. */
+    private fun runCommandId(transport: FakeTransport): Int =
+        Json.parseToJsonElement(
+            transport.sentTexts().last { it.contains("assist_pipeline/run") },
+        ).jsonObject["id"]!!.jsonPrimitive.intOrNull!!
+}
+
+private suspend fun awaitUntil(condition: () -> Boolean) {
+    withTimeout(60_000) {
+        while (!condition()) delay(1)
+    }
+}
