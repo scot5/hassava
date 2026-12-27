@@ -90,7 +90,11 @@ of spec 03 later: each reply can carry a card rendered as a thread item.
   the gesture converts to push-to-talk: releasing the finger stops the audio
   input as before. A second tap while a tap-mode run listens cancels it
   (toggle off); the button label reads "Listening… (tap to cancel)" in that
-  state. Cancel stays reachable on the in-progress bubbles in every active
+  state. A tap-mode run accepted while the connection is down waits for it
+  to recover (spec 01 § State machine) and never reaches LISTENING, so the
+  label reads "Waiting… (tap to cancel)" instead — the second tap cancels
+  the waiting run all the same (issue #67). Cancel stays reachable on the
+  in-progress bubbles in every active
   state. Push-to-talk always remains available (spec 01 § Later: raise to
   talk). The button is shared by the main screen and the assistant sheet.
   In push-to-talk mode, releasing the finger when the VAD detected no

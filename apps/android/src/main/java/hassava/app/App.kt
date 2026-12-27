@@ -227,7 +227,12 @@ private fun TalkScreen(
                 }
             }
             HoldToTalkButton(
-                label = statusText(state.status, "Hold to talk", state.tapModeActive),
+                label = statusText(
+                    state.status,
+                    "Hold to talk",
+                    state.tapModeActive,
+                    state.waitingForConnection,
+                ),
                 onPress = {
                     if (ContextCompat.checkSelfPermission(
                             context,

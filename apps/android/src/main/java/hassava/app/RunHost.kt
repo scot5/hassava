@@ -247,10 +247,9 @@ class RunHost(
                 // event still loses its cancel button. Scoped to this run's
                 // own bubble, so a retiring run cannot touch a newer run's.
                 finishBubble(bubbleId)
-                // The core's runVoice calls audioInput.stop() in its own
-                // finally, but awaitConnected() sits before that try: a run
-                // cancelled while waiting for the connection never reaches
-                // it (issue #38 review). Stop the input here as a backstop;
+                // The core's runVoice stops the input in its own finally on
+                // every exit path (issue #67). Stop it here as a backstop for
+                // a collector that ends before the core's flow starts;
                 // stop() is idempotent, so a double call is safe.
                 input.stop()
                 if (currentInput === input) {

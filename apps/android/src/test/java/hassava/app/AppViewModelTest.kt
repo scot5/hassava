@@ -6,6 +6,7 @@ import hassava.core.AssistStatus
 import hassava.core.AudioInput
 import hassava.core.HaError
 import hassava.core.HaException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -121,7 +122,7 @@ class AppViewModelTest {
     fun cancelWaitingVoiceRunClosesDetector() = runVmTest(
         audioInputFactory = {
             testDetectorClosed = false
-            VadAudioInput(FakeAudioInput(), object : VadDetector {
+            VadAudioInput(HangingAudioInput(), object : VadDetector {
                 override fun process(samples: ShortArray): Float = 0f
                 override fun reset() {
                     // No-op: the fake detector carries no state to reset.
@@ -130,22 +131,19 @@ class AppViewModelTest {
             })
         },
     ) { factory, vm ->
-        // Issue #38 review: a voice run cancelled while waiting for the
-        // connection never reaches the core's try/finally (awaitConnected
-        // sits before it), so the core never calls audioInput.stop().
-        // RunHost's collector finally must stop the input as a backstop,
-        // which closes the VAD detector.
+        // Issue #67 (capture while waiting): the run reaches the core at
+        // once, so capture — and the detector — is active while the run
+        // waits for the connection. Cancelling must stop the input and
+        // close the detector, and the cancelled run must never dispatch.
         connect(vm, factory)
         dropConnection(vm, factory)
 
         assertTrue(vm.startTalking())
         runCurrent()
         assertTrue(vm.uiState.value.waitingForConnection)
-        assertFalse(testDetectorClosed, "detector not closed while waiting")
+        assertFalse(testDetectorClosed, "detector open while capture waits")
 
-        // Cancel WITHOUT calling stopTalking() first: the run never
-        // reached the core, so only RunHost's backstop can close the
-        // detector.
+        // Cancel WITHOUT calling stopTalking() first.
         vm.cancel()
         runCurrent()
 
@@ -554,5 +552,22 @@ private class FakeNoSpeechAudioInput : AudioInput {
 
     override fun stop() {
         // No-op: nothing is recording.
+    }
+}
+
+/**
+ * Microphone fake whose flow stays open until [stop], like a real recorder
+ * (issue #67): capture begins at run start, so a run waiting for the
+ * connection holds its input open until it is cancelled or stopped.
+ */
+private class HangingAudioInput : AudioInput {
+    private val done = CompletableDeferred<Unit>()
+
+    override fun start(): Flow<ByteArray> = flow {
+        done.await()
+    }
+
+    override fun stop() {
+        done.complete(Unit)
     }
 }
