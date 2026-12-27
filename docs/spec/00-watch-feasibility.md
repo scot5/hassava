@@ -78,10 +78,10 @@ C3 and C4 are expected to fail without elevated access. Confirm it anyway.
 | D2 | Can the watch reach Home Assistant directly? | Connect at home and away | |
 | D3 | How fast does a dropped connection return on screen-on? | Log 20 reconnects | |
 | D4 | Can a tile or watch face shortcut start listening in one tap? | Build a minimal tile | |
-| D5 | Can the app be set to a hardware button? | Check the watch settings | |
-| D6 | Can it replace the default assistant? | Check whether the app can be offered as one | |
+| D5 | Can the app be set to a hardware button? | Check the watch settings | **Yes, via the assistant setting.** The system's voice input settings screen (`android.settings.VOICE_INPUT_SETTINGS`) opens on the watch and lists the available device assistant apps. Verified 2026-12-27 (Pixel Watch 5, Android 17) |
+| D6 | Can it replace the default assistant? | Check whether the app can be offered as one | **Yes, via the ASSIST intent filter — not via VoiceInteractionService.** An app that declares `android.intent.action.ASSIST` on its main activity is offered in the device assistant setting (the probe app appeared there). An app that declares a `VoiceInteractionService` (the phone's approach, issue #33) is **not** offered on Wear OS (hassava did not appear in the same setting). Verified 2026-12-27 (Pixel Watch 5, Android 17) |
 
-D1 to D3 are run on the real watch as part of issue #46 (milestone 6, watch app); results are recorded here when reported.
+D1 to D3 are run on the real watch as part of issue #46 (milestone 6, watch app); results are recorded here when reported. D5 and D6 were verified on the real watch as part of issue #48 on 2026-12-27 (Pixel Watch 5, Android 17): the device assistant setting opens via `android.settings.VOICE_INPUT_SETTINGS`, the probe app (ASSIST intent filter) is offered there, and the hassava app (VoiceInteractionService) is not — Wear OS uses the ASSIST intent filter, not the phone's VoiceInteractionService pattern.
 
 ### E. Battery
 

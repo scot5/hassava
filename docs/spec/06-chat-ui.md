@@ -207,6 +207,74 @@ improvements come first (SPEC.md). Area: `app`.
   description, which hassava does not provide; the assistant sheet targets
   Android 12 and later.
 
+## Watch assistant (Wear OS device assistant)
+
+Added 2026-12-27 (issue #48, decisions with the owner the same day; approach
+corrected the same day after on-device verification). Milestone: 6 (watch
+app, pulled ahead of milestone 5). Area: `watch`.
+
+- **Device assistant via ASSIST intent filter.** Wear OS offers an app as a
+  device assistant when its main activity declares an `android.intent.action.ASSIST`
+  intent filter — not through the phone's `VoiceInteractionService` pattern
+  (issue #33). Verified on device 2026-12-27 (Pixel Watch 5, Android 17):
+  the probe app (ASSIST intent filter) appeared in the device assistant
+  setting; the hassava app (VoiceInteractionService) did not (spec 00 D6).
+  The watch app's `MainActivity` declares the ASSIST intent filter with
+  `launchMode="singleTask"`, so a long-press of the hardware button opens
+  the app (or brings it forward) with `action=ASSIST`.
+- **Full-screen, starts listening immediately.** The ASSIST intent opens the
+  existing main screen full-screen — no separate session window, no
+  bottom-sheet metaphor on Wear OS. `MainActivity` detects the ASSIST action
+  in `onCreate`/`onNewIntent` and calls `WearViewModel.onAssistantInvocation()`,
+  which starts a voice run right away (like the phone since issue #35).
+  Auto-listen is skipped when no valid HA profile is stored, the
+  microphone permission is missing, or the app does not hold the
+  device-assistant role. On a cold start the run starts once the
+  shared connection leaves DISCONNECTED; the wait shows as "Waiting for
+  connection…" and Cancel withdraws it (CodeRabbit review, PR #52). While
+  any run is active or a reply plays, auto-listen refuses (spec 01: one
+  run at a time); an explicit button tap still interrupts a playing reply.
+- **Assistant role required, sender unverified** (owner decision
+  2026-12-27, CodeRabbit review of PR #52). Any app on the watch can fire
+  an explicit ASSIST intent at the exported `MainActivity`, so the
+  invocation is only honoured while hassava holds `RoleManager.ROLE_ASSISTANT`
+  (the user picked it in the device assistant setting). That does not
+  distinguish the system from another app while the role is held;
+  verifying the sender (launching uid or referrer) needs on-device
+  research, tracked in issue #53. The launch intent is handled only on
+  fresh creation (`savedInstanceState == null`), so a configuration change
+  never replays a consumed invocation.
+- **Tap-to-toggle, not hold-to-talk** (owner decision 2026-12-27, issue
+  #48). The watch's talk button is a toggle: a tap starts listening, a
+  second tap stops and sends the audio. Hold-to-talk (the original issue
+  #46 design) felt awkward on the watch. Without on-device VAD (which
+  belongs to issue #49) the second tap is the end-of-speech signal. When
+  the assistant invocation starts listening, the first tap is already done
+  — the user speaks and taps to stop. A tap while a reply plays interrupts
+  it (spec 01). The button sends an explicit start or stop decided from
+  the rendered state, not a toggle re-decided from the live connection
+  state, so a tap meant to stop a run that already ended cannot start a
+  new recording (CodeRabbit review, PR #52). While a run or an invocation
+  waits for the connection, the button shows "Waiting for connection…"
+  and is disabled; Cancel stays available. **Limitation until #49:** without VAD there is no local
+  no-speech detection — if the user taps to start, says nothing and taps
+  to stop, silence is sent to HA (the phone's VadAudioInput, issue #37,
+  surfaces NoSpeechDetected locally in this case). Issue #49 adds the
+  Silero VAD to the watch.
+- **Same screen, same ViewModel.** There is no separate assistant session or
+  ViewModel on the watch — the ASSIST intent opens the same `MainActivity`
+  and `WearViewModel` as a normal app launch. The tap-to-toggle button,
+  status, transcript, reply text and Cancel are the same UI.
+- **Hiding counts as closing.** `onScreenStop()` cancels a pending
+  auto-listen, so a hidden app never starts a run when the connection
+  recovers (mirrors the phone's issue #35).
+- **No microphone foreground service.** The ASSIST intent opens the app as a
+  normal full-screen activity, where the while-in-use microphone grant
+  applies. The phone's microphone foreground service promotion (spec 06 §
+  Assistant sheet) is not needed and not used on the watch.
+- **After the reply.** Left open for now; mirrors whatever issue #43 decides
+  for the phone.
+
 ## Acceptance criteria
 
 - [ ] Spoken and typed messages both appear in the thread with their replies

@@ -14,6 +14,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -26,15 +27,26 @@ data class WearUiState(
     val error: String? = null,
     val warning: String? = null,
     val waitingForConnection: Boolean = false,
+    /** True while an assistant invocation waits for the connection before
+     * auto-listening (CodeRabbit review, PR #52: the wait must be visible
+     * and cancellable). */
+    val autoListenPending: Boolean = false,
 )
 
 /**
- * The watch app screen (issue #46): hold-to-talk, status, transcript and
- * reply text, cancel. No chat thread and no typed input — spec 06 covers
+ * The watch app screen (issue #46): tap-to-talk toggle, status, transcript
+ * and reply text, cancel. No chat thread and no typed input — spec 06 covers
  * phone, tablet and desktop; the watch gets a separate minimal Compose UI.
  *
- * No on-device VAD in this issue: hold-to-talk ends on release; Silero VAD
- * (#37) belongs to #49 (raise to talk).
+ * Tap-to-toggle (owner decision 2026-12-27, issue #48): a tap starts
+ * listening, a second tap stops and sends the audio. Hold-to-talk felt
+ * awkward on the watch; without on-device VAD (which belongs to #49) the
+ * second tap is the end-of-speech signal. The assistant invocation (ASSIST
+ * intent) starts listening immediately — the first tap is already done.
+ * The button sends an explicit start or stop decided from the rendered
+ * state, not a toggle re-decided from the live connection state, so a tap
+ * meant to stop a run that already ended cannot start a new recording
+ * (CodeRabbit review, PR #52).
  *
  * The HA connection is shared process-wide through [WearHaConnection].
  * The connection is bound to screen visibility, not to this ViewModel's
@@ -49,6 +61,14 @@ class WearViewModel(
     private val connection: WearHaConnection,
     private val audioInputFactory: () -> AudioInput,
     private val audioOutputFactory: () -> AudioOutput,
+    /** True when the microphone permission is granted; injected so the
+     * unit tests run on the JVM with fakes (issue #48). */
+    private val micPermissionGranted: () -> Boolean = { true },
+    /** True when the user picked hassava as the device assistant; injected
+     * so the unit tests run on the JVM with fakes (CodeRabbit review,
+     * PR #52: an ASSIST intent is only honoured while the app holds the
+     * assistant role). */
+    private val assistantRoleHeld: () -> Boolean = { true },
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(WearUiState())
@@ -65,6 +85,15 @@ class WearViewModel(
 
     /** Token of the run waiting for the connection, or null. */
     private var waitingRunToken: Any? = null
+
+    /**
+     * The pending auto-listen of the current assistant invocation (issue
+     * #48), or null when no invocation waits for the connection. Cancelled
+     * by [cancel] (screen stop or the Cancel button), so a hidden app never
+     * starts a run when the connection recovers and the user can withdraw
+     * the queued invocation (CodeRabbit review, PR #52).
+     */
+    private var autoListenJob: Job? = null
 
     init {
         refreshConfig()
@@ -115,12 +144,68 @@ class WearViewModel(
 
     /**
      * Called from the activity's onStop: cancels this screen's run and
-     * releases the shared connection (spec 01 § Connection: connect on
-     * demand while the app is visible).
+     * pending auto-listen, and releases the shared connection (spec 01 §
+     * Connection: connect on demand while the app is visible).
      */
     fun onScreenStop() {
+        // A hidden app never starts a run when the connection recovers
+        // (issue #48, mirrors the phone's issue #35).
         cancel()
         connection.release()
+    }
+
+    /**
+     * The system assistant gesture invoked the app (issue #48): the activity
+     * was launched through the ASSIST intent (long-press of the hardware
+     * button, once the user picks hassava as the device assistant). Start a
+     * voice run right away instead of waiting for a button tap, like the
+     * phone since #35. The user speaks and taps the button to stop and send
+     * (tap-to-toggle, owner decision 2026-12-27).
+     *
+     * Auto-listen is skipped when no valid HA profile is stored, the
+     * microphone permission is missing, or the app does not hold the
+     * device-assistant role (CodeRabbit review, PR #52: any app can fire
+     * an explicit ASSIST intent at the exported activity, so the intent
+     * is only honoured while the user picked hassava as the assistant;
+     * verifying the sender is the system is tracked in a follow-up
+     * issue). On a cold start the run starts once the connection leaves
+     * DISCONNECTED; the wait shows in the UI and Cancel withdraws it.
+     * One attempt only: while any run is active or a reply plays,
+     * admission refuses and the user talks via the button (spec 01: one
+     * run at a time).
+     */
+    fun onAssistantInvocation() {
+        autoListenJob?.cancel()
+        autoListenJob = viewModelScope.launch {
+            if (!assistantRoleHeld()) return@launch
+            if (!hasValidProfile()) return@launch
+            if (!micPermissionGranted()) return@launch
+            if (connection.state.value.status == AssistStatus.DISCONNECTED) {
+                _uiState.update { it.copy(autoListenPending = true) }
+            }
+            try {
+                connection.state.first { it.status != AssistStatus.DISCONNECTED }
+                // No interrupt: an invocation never cuts off a playing reply
+                // (spec 06, CodeRabbit review of PR #44). An explicit button
+                // press still interrupts.
+                startTalking(allowInterrupt = false)
+            } finally {
+                _uiState.update { it.copy(autoListenPending = false) }
+            }
+        }
+    }
+
+    /** True when a valid HA URL and token are stored (issue #48). */
+    private suspend fun hasValidProfile(): Boolean {
+        val url = store.get(ProfileKeys.URL)
+        val token = store.get(ProfileKeys.TOKEN)
+        if (url.isNullOrBlank() || token.isNullOrBlank()) return false
+        return try {
+            HaConfig(url, token)
+            true
+        } catch (e: IllegalArgumentException) {
+            false
+        }
     }
 
     /** Re-reads the stored profile and updates hasConfig and warning. */
@@ -142,13 +227,17 @@ class WearViewModel(
     }
 
     /**
-     * Hold-to-talk: starts a voice run and returns true when one started.
-     * [stopTalking] (button released) completes the audio flow; the run then
-     * continues to the spoken reply. Pressing while a reply plays interrupts
-     * it (spec 01); pressing while disconnected or while another run is
-     * active is refused.
+     * Starts a voice run and returns true when one started. [stopTalking]
+     * (the second tap) completes the audio flow; the run then continues to
+     * the spoken reply. Starting while a reply plays interrupts it
+     * (spec 01); starting while disconnected or while another run is active
+     * is refused.
+     *
+     * [allowInterrupt] is false for auto-listen on assistant invocation
+     * (issue #48: never cuts off a playing reply) and true for an explicit
+     * button tap.
      */
-    fun startTalking(): Boolean {
+    fun startTalking(allowInterrupt: Boolean = true): Boolean {
         val c = connection.currentClient() ?: return false
         val status = connection.state.value.status
         when (status) {
@@ -158,6 +247,7 @@ class WearViewModel(
             -> return false
             else -> Unit
         }
+        if (!allowInterrupt && status == AssistStatus.SPEAKING) return false
         if (currentInput != null && status != AssistStatus.SPEAKING) return false
         val token = Any()
         if (status == AssistStatus.ERROR) {
@@ -181,18 +271,22 @@ class WearViewModel(
         return true
     }
 
-    /** Push-to-talk release: stop the audio input (spec 01). */
+    /** Second tap: stop the audio input, sending the speech (spec 01). */
     fun stopTalking() {
         currentInput?.stop()
     }
 
-    /** Cancel (spec 01): works from every active state. */
+    /** Cancel (spec 01): works from every active state, and withdraws a
+     * pending auto-listen (CodeRabbit review, PR #52). */
     fun cancel() {
+        autoListenJob?.cancel()
+        autoListenJob = null
         voiceRunJob?.cancel()
         voiceRunJob = null
         currentInput?.stop()
         currentInput = null
         clearWaiting()
+        _uiState.update { it.copy(autoListenPending = false) }
         connection.currentClient()?.cancelActiveRun(runOwner)
     }
 
@@ -229,6 +323,17 @@ class WearViewModel(
                 connection = WearHaConnections.process(context, store),
                 audioInputFactory = { WearAudioInput(context) },
                 audioOutputFactory = { WearAudioOutput() },
+                micPermissionGranted = {
+                    androidx.core.content.ContextCompat.checkSelfPermission(
+                        context,
+                        android.Manifest.permission.RECORD_AUDIO,
+                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                },
+                assistantRoleHeld = {
+                    val roleManager =
+                        context.getSystemService(android.app.role.RoleManager::class.java)
+                    roleManager.isRoleHeld(android.app.role.RoleManager.ROLE_ASSISTANT)
+                },
             )
         }
     }

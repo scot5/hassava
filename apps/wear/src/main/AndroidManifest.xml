@@ -26,10 +26,21 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTask"
             android:taskAffinity="">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- Device assistant (issue #48): Wear OS offers the app as a
+                 device assistant through the ASSIST intent filter, not
+                 through VoiceInteractionService (verified on device
+                 2026-12-27, Pixel Watch 5: the VoiceInteractionService
+                 approach did not appear in the assistant setting; the
+                 probe app's ASSIST intent filter did — spec 00 D6). -->
+            <intent-filter>
+                <action android:name="android.intent.action.ASSIST" />
+                <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
 

@@ -104,7 +104,7 @@ Raise the watch and speak, with no wake word or button.
 
 ### Rules
 
-- Off by default. Push-to-talk always remains available through the app and a tile.
+- Off by default. Tap-to-talk (a toggle: tap to start, tap to stop and send) always remains available through the app and a tile. On the watch, tap-to-toggle replaces the original hold-to-talk design (owner decision 2026-12-27, issue #48); on the phone, both tap-to-talk and hold-to-talk are available (issue #38).
 - Do not listen when the watch is off the wrist, charging, in theater or bedtime mode, or in a call.
 - Offer a pause option and a battery level below which it switches itself off.
 - A screen-on from a touch or a notification is not a raise. Ignore it where the watch allows telling them apart.
