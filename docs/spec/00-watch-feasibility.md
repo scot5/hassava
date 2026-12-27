@@ -81,6 +81,8 @@ C3 and C4 are expected to fail without elevated access. Confirm it anyway.
 | D5 | Can the app be set to a hardware button? | Check the watch settings | |
 | D6 | Can it replace the default assistant? | Check whether the app can be offered as one | |
 
+D1 to D3 are run on the real watch as part of issue #46 (milestone 6, watch app); results are recorded here when reported.
+
 ### E. Battery
 
 Run last, one full day each, with similar use. Note start and end percentage and hours worn.

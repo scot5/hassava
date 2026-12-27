@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Deploy the debug build of the app to a device.
 #
-# Usage: ./deploy.sh <target>
+# Usage: ./deploy.sh <target>[:wear]
 #
 # Targets come from deploy-devices.yaml (gitignored, kept local): a list of
 # entries with name and serial keys. Add a device by adding an entry there;
 # no script change needed. If the file is missing, the script creates it with
 # commented examples. Run without arguments to list the known targets.
+# Append :wear to a target name to deploy the watch app (apps/wear/) instead
+# of the phone app (apps/android/).
 #
 # Needs a full JDK (with jlink) for Gradle: set JAVA_HOME, or the script
 # picks the first JDK under ~/.jdks. The Android SDK comes from
@@ -56,14 +58,25 @@ list_targets() {
 
 target="${1:-}"
 if [[ -z "$target" ]]; then
-  echo "usage: $0 <target>" >&2
+  echo "usage: $0 <target>[:wear]" >&2
   list_targets
+  echo "  append :wear to a target name to deploy the watch app instead" >&2
   exit 2
 fi
 
-serial=$(printf '%s\n' "$devices" | awk -F '\t' -v t="$target" '$1 == t { print $2 }')
+# Target format: <name> for the phone app, <name>:wear for the watch app.
+module=":apps:android"
+apk_path="apps/android/build/outputs/apk/debug/android-debug.apk"
+lookup_target="$target"
+if [[ "$target" == *":wear" ]]; then
+  lookup_target="${target%:wear}"
+  module=":apps:wear"
+  apk_path="apps/wear/build/outputs/apk/debug/wear-debug.apk"
+fi
+
+serial=$(printf '%s\n' "$devices" | awk -F '\t' -v t="$lookup_target" '$1 == t { print $2 }')
 [[ -n "$serial" ]] || {
-  echo "unknown target '$target'" >&2
+  echo "unknown target '$lookup_target'" >&2
   list_targets
   exit 2
 }
@@ -87,12 +100,11 @@ fi
 [[ -n "${JAVA_HOME:-}" ]] || { echo "set JAVA_HOME to a full JDK (with jlink)" >&2; exit 1; }
 export JAVA_HOME
 
-# --- Device must be connected -------------------------------------------------
-"$adb" devices | grep -q "^$serial[[:space:]]" \
-  || { echo "device '$serial' ($target) is not connected" >&2; "$adb" devices >&2; exit 1; }
-
 # --- Build and install --------------------------------------------------------
-./gradlew :apps:android:assembleDebug --console=plain
-"$adb" -s "$serial" install -r apps/android/build/outputs/apk/debug/android-debug.apk
+"$adb" devices | grep -q "^$serial[[:space:]]" \
+  || { echo "device '$serial' ($lookup_target) is not connected" >&2; "$adb" devices >&2; exit 1; }
 
-echo "deployed to $target ($serial)"
+./gradlew "$module":assembleDebug --console=plain
+"$adb" -s "$serial" install -r "$apk_path"
+
+echo "deployed to $lookup_target ($serial)"

@@ -24,6 +24,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -32,6 +33,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import hassava.core.AssistStatus
+import kotlinx.coroutines.launch
 
 @Composable
 fun HassavaTheme(content: @Composable () -> Unit) {
@@ -86,6 +88,30 @@ private fun SettingsScreen(state: UiState, viewModel: AppViewModel) {
                 enabled = state.url.isNotBlank() && tokenField.text.isNotBlank(),
             ) {
                 Text("Save and connect")
+            }
+            // Send the stored profile to the paired watch over the data layer
+            // (issue #46). Uses the saved values, not the field drafts.
+            var sendToWatchResult by rememberSaveable { mutableStateOf<String?>(null) }
+            val scope = rememberCoroutineScope()
+            val context = LocalContext.current
+            Button(
+                onClick = {
+                    scope.launch {
+                        sendToWatchResult = try {
+                            val sender = WearConfigSender(context)
+                            sender.sendConfig(state.url, state.token)
+                            "Sent to watch."
+                        } catch (e: Exception) {
+                            "Send failed: ${e.message}"
+                        }
+                    }
+                },
+                enabled = state.url.isNotBlank() && state.token.isNotBlank(),
+            ) {
+                Text("Send to watch")
+            }
+            sendToWatchResult?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall)
             }
         }
     }
