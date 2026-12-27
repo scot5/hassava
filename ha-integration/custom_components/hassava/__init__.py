@@ -204,7 +204,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # Like the WS commands, the action stays registered on unload; the
         # handler looks the hub up at call time and refuses when the
         # integration is not set up.
-        async def _ask_background(call) -> None:
+        def _ask_background(call) -> None:
             _handle_ask_background(hass, call)
 
         hass.services.async_register(
