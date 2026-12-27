@@ -235,82 +235,132 @@ class HaClient(
         // has and ends speech.
         val audioChunks = Channel<ByteArray>(MAX_BUFFERED_AUDIO_CHUNKS)
         val audioFailure = CompletableDeferred<HaError>()
-        val captureJob = launch {
-            try {
-                audioInput.start().collect { chunk ->
-                    if (!audioChunks.trySend(chunk).isSuccess) {
-                        audioInput.stop()
-                        audioChunks.close()
-                        return@collect
-                    }
-                }
-                audioChunks.close()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: HaException) {
-                audioFailure.complete(e.error)
-                audioChunks.close(e)
-            } catch (e: Exception) {
-                audioChunks.close(e)
-            }
-        }
+        val captureJob = launchCaptureJob(audioInput, audioChunks, audioFailure)
         try {
-            try {
-                awaitConnectedForVoice(audioFailure)
-            } catch (e: HaException) {
-                if (e.error is HaError.LoginExpired) throw e
-                // The audio failed while the run waited for the connection
-                // (for example the VAD's no-speech timeout, issue #67):
-                // surface the error without registering a run, so there is
-                // nothing to unsubscribe.
-                send(PipelineEvent.Failed(failureCode(e.error), e.error.toString()))
-                return@channelFlow
-            }
-            val messages = Channel<ServerMessage>(Channel.UNLIMITED)
-            val runDeviceId = deviceId ?: currentDeviceId()
-            // Completed with the handler id once HA is ready to receive audio.
-            val sttReady = CompletableDeferred<Int>()
-            var audioJob: Job? = null
-            var id: Int? = null
-            var completed = false
-            try {
-                // Starting a run retires any active run, which stops a playing
-                // reply (spec 01: starting to talk stops playback). beginRun
-                // sends the run's first message under the same lock that
-                // allocates its id (spec 01: ids strictly increase on the wire).
-                val runId = beginRun(messages, ActiveAudio(audioInput, audioOutput), owner) {
-                    voiceRunMessage(it, SAMPLE_RATE, conversationId, pipelineId, runDeviceId)
-                }
-                id = runId
-                updateStateIfCurrent(runId) {
-                    it.copy(status = AssistStatus.LISTENING, transcript = null, replyText = null, error = null)
-                }
-                audioJob = launchAudioJob(sttReady, audioChunks, runId, this::send)
-                completed = collectVoiceMessages(runId, messages, sttReady, audioOutput, conversationId, this::send)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                send(PipelineEvent.ConnectionLost)
-                val runId = id
-                if (runId != null) {
-                    updateStateIfCurrent(runId) { it.copy(status = AssistStatus.ERROR, error = HaError.Unreachable) }
-                }
-            } finally {
-                audioJob?.cancel()
-                audioInput.stop()
-                val runId = id
-                if (runId != null) {
-                    finishRun(runId, messages, completed)
-                } else {
-                    messages.close()
-                }
-            }
+            if (!awaitVoiceConnected(audioFailure)) return@channelFlow
+            runVoiceSession(
+                audioInput,
+                audioOutput,
+                audioChunks,
+                conversationId,
+                pipelineId,
+                deviceId,
+                owner,
+            )
         } finally {
             // Backstop for every exit path, including cancellation during the
-            // connection wait, where the inner finally never runs.
+            // connection wait, where the session's finally never runs.
             captureJob.cancel()
             audioInput.stop()
             audioChunks.close()
+        }
+    }
+
+    /**
+     * Captures the microphone into [audioChunks] until the input's flow ends
+     * (issue #67). A full buffer with no drainer — the connection is down and
+     * the user keeps talking — stops the input and closes the channel, so
+     * capture aborts gracefully instead of growing memory without bound. An
+     * [HaException] also completes [audioFailure], so a failure during the
+     * connection wait can fail the run fast; any other failure closes the
+     * channel with its cause.
+     */
+    private fun CoroutineScope.launchCaptureJob(
+        audioInput: AudioInput,
+        audioChunks: Channel<ByteArray>,
+        audioFailure: CompletableDeferred<HaError>,
+    ): Job = launch {
+        try {
+            audioInput.start().collect { chunk ->
+                if (!audioChunks.trySend(chunk).isSuccess) {
+                    audioInput.stop()
+                    audioChunks.close()
+                    return@collect
+                }
+            }
+            audioChunks.close()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: HaException) {
+            audioFailure.complete(e.error)
+            audioChunks.close(e)
+        } catch (e: Exception) {
+            audioChunks.close(e)
+        }
+    }
+
+    /**
+     * Waits for the connection like [awaitConnectedForVoice]. Returns false
+     * when the audio failed while the run waited (for example the VAD's
+     * no-speech timeout, issue #67): the error is surfaced without
+     * registering a run, so there is nothing to unsubscribe. A login-expired
+     * error still propagates as [HaException], and cancellation propagates
+     * like it does from [awaitConnectedForVoice].
+     */
+    private suspend fun ProducerScope<PipelineEvent>.awaitVoiceConnected(
+        audioFailure: Deferred<HaError>,
+    ): Boolean {
+        try {
+            awaitConnectedForVoice(audioFailure)
+            return true
+        } catch (e: HaException) {
+            if (e.error is HaError.LoginExpired) throw e
+            send(PipelineEvent.Failed(failureCode(e.error), e.error.toString()))
+            return false
+        }
+    }
+
+    /**
+     * The connected part of a voice run ([runVoice]): registers the run,
+     * streams the captured audio once stt-start arrives and collects the
+     * server messages. Starting a run retires any active run, which stops a
+     * playing reply (spec 01: starting to talk stops playback). beginRun
+     * sends the run's first message under the same lock that allocates its
+     * id (spec 01: ids strictly increase on the wire).
+     */
+    private suspend fun ProducerScope<PipelineEvent>.runVoiceSession(
+        audioInput: AudioInput,
+        audioOutput: AudioOutput,
+        audioChunks: ReceiveChannel<ByteArray>,
+        conversationId: String?,
+        pipelineId: String?,
+        deviceId: String?,
+        owner: Any?,
+    ) {
+        val messages = Channel<ServerMessage>(Channel.UNLIMITED)
+        val runDeviceId = deviceId ?: currentDeviceId()
+        // Completed with the handler id once HA is ready to receive audio.
+        val sttReady = CompletableDeferred<Int>()
+        var audioJob: Job? = null
+        var id: Int? = null
+        var completed = false
+        try {
+            val runId = beginRun(messages, ActiveAudio(audioInput, audioOutput), owner) {
+                voiceRunMessage(it, SAMPLE_RATE, conversationId, pipelineId, runDeviceId)
+            }
+            id = runId
+            updateStateIfCurrent(runId) {
+                it.copy(status = AssistStatus.LISTENING, transcript = null, replyText = null, error = null)
+            }
+            audioJob = launchAudioJob(sttReady, audioChunks, runId, this::send)
+            completed = collectVoiceMessages(runId, messages, sttReady, audioOutput, conversationId, this::send)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            send(PipelineEvent.ConnectionLost)
+            val runId = id
+            if (runId != null) {
+                updateStateIfCurrent(runId) { it.copy(status = AssistStatus.ERROR, error = HaError.Unreachable) }
+            }
+        } finally {
+            audioJob?.cancel()
+            audioInput.stop()
+            val runId = id
+            if (runId != null) {
+                finishRun(runId, messages, completed)
+            } else {
+                messages.close()
+            }
         }
     }
 
