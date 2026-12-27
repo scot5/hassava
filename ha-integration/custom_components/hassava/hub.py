@@ -13,17 +13,31 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.components.conversation import async_converse
+from homeassistant.core import Context, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 
 from .const import (
+    BACKGROUND_STATUS_FAILED,
+    BACKGROUND_STATUS_RUNNING,
+    BACKGROUND_STATUS_SUCCESS,
     CAPABILITY_VOLUME,
     COMMAND_EXPIRES_IN,
     COMMAND_LOG_SIZE,
     COMMAND_TIMEOUT,
     COMMAND_VOLUME_SET,
+    CONF_AGENT_NAME,
+    CONF_BACKGROUND_AGENT,
+    CONF_KEEP_ANSWERS_MINUTES,
+    CONF_TIME_LIMIT_MINUTES,
+    DEFAULT_AGENT_NAME,
+    DEFAULT_KEEP_ANSWERS_MINUTES,
+    DEFAULT_TIME_LIMIT_MINUTES,
     DOMAIN,
+    EVENT_BACKGROUND_ANSWER,
+    EVENT_BACKGROUND_PENDING,
+    MAX_RUNNING_BACKGROUND_PER_CLIENT,
     RESULT_SUCCESS,
 )
 
@@ -66,6 +80,48 @@ class ClientSession:
     pending: dict[str, asyncio.Future] = field(default_factory=dict)
 
 
+@dataclass
+class BackgroundRequest:
+    """One background agent request (spec 07).
+
+    Stored in the hub per client_id, not in ClientSession: a client
+    re-registers every 5 minutes and each registration creates a new
+    session object, so anything kept there would be lost. In memory only.
+    """
+
+    request_id: str
+    client_id: str
+    device_id: str
+    query: str
+    language: str | None
+    user_id: str | None
+    agent_id: str
+    agent_name: str
+    time_limit_seconds: float
+    status: str = BACKGROUND_STATUS_RUNNING
+    text: str | None = None
+    finished_at: datetime | None = None
+
+
+async def _async_ask_agent(hass: HomeAssistant, request: BackgroundRequest) -> str:
+    """Run one background agent request and return the answer text.
+
+    Every request starts a new conversation (spec 07). Written against the
+    HA 2026.12 conversation API (async_converse); the answer text is the
+    plain speech of the intent response.
+    """
+    result = await async_converse(
+        hass,
+        request.query,
+        conversation_id=None,  # a new conversation per request
+        context=Context(user_id=request.user_id),
+        language=request.language,
+        agent_id=request.agent_id,
+    )
+    speech = result.response.speech.get("plain") or {}
+    return speech.get("speech") or ""
+
+
 def _expires_at() -> str:
     """ISO-8601 UTC timestamp with Z suffix, COMMAND_EXPIRES_IN from now."""
     expires = datetime.now(timezone.utc) + timedelta(seconds=COMMAND_EXPIRES_IN)
@@ -88,6 +144,8 @@ class HassavaHub:
         self._entities: dict[str, Any] = {}
         self._add_entities: Any = None
         self._command_log: deque[CommandLogEntry] = deque(maxlen=COMMAND_LOG_SIZE)
+        # Background requests per client_id, then request_id (spec 07).
+        self.background_requests: dict[str, dict[str, BackgroundRequest]] = {}
 
     @property
     def command_log(self) -> list[CommandLogEntry]:
@@ -186,6 +244,227 @@ class HassavaHub:
         subscribing only records where commands are sent.
         """
         session.subscription_id = subscription_id
+
+    # --- Background agent (spec 07, direct route) ---
+
+    def _options(self) -> dict:
+        """The config entry's options; empty when none are set."""
+        return getattr(self.entry, "options", None) or {}
+
+    def _time_limit_seconds(self) -> float:
+        minutes = self._options().get(
+            CONF_TIME_LIMIT_MINUTES, DEFAULT_TIME_LIMIT_MINUTES
+        )
+        return float(minutes) * 60
+
+    def _keep_answers_seconds(self) -> float:
+        minutes = self._options().get(
+            CONF_KEEP_ANSWERS_MINUTES, DEFAULT_KEEP_ANSWERS_MINUTES
+        )
+        return float(minutes) * 60
+
+    def start_background(
+        self,
+        device_id: str,
+        query: str,
+        language: str | None,
+        user_id: str | None,
+    ) -> BackgroundRequest:
+        """Start a background agent request; returns at once (spec 07).
+
+        Must be called from the event loop. Raises HomeAssistantError with
+        a clear reason when the request is refused. Questions and answers
+        are never written to the command log or HA's log.
+        """
+        options = self._options()
+        agent_id = options.get(CONF_BACKGROUND_AGENT)
+        if not agent_id:
+            raise HomeAssistantError("No background agent is configured")
+        session = next(
+            (s for s in self.sessions.values() if s.device_id == device_id), None
+        )
+        if session is None:
+            raise HomeAssistantError(f"Device {device_id} is not a hassava client")
+        running = [
+            r
+            for r in self.background_requests.get(session.client_id, {}).values()
+            if r.status == BACKGROUND_STATUS_RUNNING
+        ]
+        if len(running) >= MAX_RUNNING_BACKGROUND_PER_CLIENT:
+            raise HomeAssistantError(
+                f"Client {session.name} already has "
+                f"{MAX_RUNNING_BACKGROUND_PER_CLIENT} background requests running"
+            )
+        self._drop_expired(session.client_id)
+        request = BackgroundRequest(
+            request_id=str(uuid.uuid4()),
+            client_id=session.client_id,
+            device_id=device_id,
+            query=query,
+            language=language or self.hass.config.language,
+            user_id=user_id,
+            agent_id=agent_id,
+            agent_name=options.get(CONF_AGENT_NAME, DEFAULT_AGENT_NAME),
+            time_limit_seconds=self._time_limit_seconds(),
+        )
+        self.background_requests.setdefault(session.client_id, {})[
+            request.request_id
+        ] = request
+        self._send_pending(session, request)
+        # A background task owned by the config entry: unloading the
+        # integration cancels it (spec 07).
+        self.entry.async_create_background_task(
+            self.hass,
+            self._run_background(request),
+            f"hassava.background.{request.request_id}",
+        )
+        return request
+
+    async def _run_background(self, request: BackgroundRequest) -> None:
+        """Ask the agent, record the outcome and deliver the answer.
+
+        An agent error or the time limit produces a `failed` answer; success
+        is never reported for it. Cancellation (entry unload) propagates.
+        """
+        try:
+            text = await asyncio.wait_for(
+                _async_ask_agent(self.hass, request),
+                timeout=request.time_limit_seconds,
+            )
+        except asyncio.TimeoutError:
+            request.status = BACKGROUND_STATUS_FAILED
+            request.text = "The background agent did not answer in time"
+        except Exception:  # noqa: BLE001 - any agent error becomes `failed`
+            request.status = BACKGROUND_STATUS_FAILED
+            request.text = "The background agent returned an error"
+        else:
+            request.status = BACKGROUND_STATUS_SUCCESS
+            request.text = text
+        request.finished_at = datetime.now(timezone.utc)
+        self._deliver_answer(request)
+
+    def _session_for_delivery(
+        self, request: BackgroundRequest
+    ) -> ClientSession | None:
+        """The session an event may be sent to, or None.
+
+        Only an online, subscribed session of the same HA user that asked
+        may receive the request's events (spec 07: answers can hold email
+        content, so never deliver to a different user).
+        """
+        session = self.sessions.get(request.client_id)
+        if (
+            session is None
+            or not session.online
+            or session.subscription_id is None
+            or session.user_id != request.user_id
+        ):
+            return None
+        return session
+
+    def _send_pending(
+        self, session: ClientSession, request: BackgroundRequest
+    ) -> None:
+        """Send background_pending, if this session may receive it."""
+        if (
+            not session.online
+            or session.subscription_id is None
+            or session.user_id != request.user_id
+        ):
+            return
+        session.connection.send_event(
+            session.subscription_id,
+            {
+                "type": EVENT_BACKGROUND_PENDING,
+                "request_id": request.request_id,
+                "query": request.query,
+                "agent_name": request.agent_name,
+            },
+        )
+
+    def _answer_event(self, request: BackgroundRequest) -> dict:
+        age_seconds = 0
+        if request.finished_at is not None:
+            age_seconds = max(
+                0,
+                int(
+                    (
+                        datetime.now(timezone.utc) - request.finished_at
+                    ).total_seconds()
+                ),
+            )
+        return {
+            "type": EVENT_BACKGROUND_ANSWER,
+            "request_id": request.request_id,
+            "query": request.query,
+            "agent_name": request.agent_name,
+            "status": request.status,
+            "text": request.text,
+            "age_seconds": age_seconds,
+        }
+
+    def _deliver_answer(self, request: BackgroundRequest) -> None:
+        """Send the answer now if the client is online; else it waits.
+
+        The answer stays stored until acknowledged, so it is sent again on
+        each subscribe (spec 07).
+        """
+        session = self._session_for_delivery(request)
+        if session is None:
+            return
+        session.connection.send_event(
+            session.subscription_id, self._answer_event(request)
+        )
+
+    def deliver_stored_background(self, session: ClientSession) -> None:
+        """Send stored answers and running pendings after a subscribe.
+
+        Called after the subscribe result message: subscribeWithRetry
+        treats an event before the result as a lost acknowledgement
+        (spec 07).
+        """
+        self._drop_expired(session.client_id)
+        for request in list(
+            self.background_requests.get(session.client_id, {}).values()
+        ):
+            if request.status == BACKGROUND_STATUS_RUNNING:
+                self._send_pending(session, request)
+            else:
+                if self._session_for_delivery(request) is session:
+                    session.connection.send_event(
+                        session.subscription_id, self._answer_event(request)
+                    )
+
+    def acknowledge_background(
+        self, session: ClientSession, request_id: str
+    ) -> None:
+        """Delete a delivered answer; unknown IDs are ignored (spec 07)."""
+        requests = self.background_requests.get(session.client_id)
+        if not requests:
+            return
+        request = requests.get(request_id)
+        if request is None or request.user_id != session.user_id:
+            return
+        del requests[request_id]
+        if not requests:
+            self.background_requests.pop(session.client_id, None)
+
+    def _drop_expired(self, client_id: str) -> None:
+        """Drop answers kept longer than the 'keep answers for' option."""
+        requests = self.background_requests.get(client_id)
+        if not requests:
+            return
+        keep_seconds = self._keep_answers_seconds()
+        now = datetime.now(timezone.utc)
+        for request_id, request in list(requests.items()):
+            if (
+                request.status != BACKGROUND_STATUS_RUNNING
+                and request.finished_at is not None
+                and (now - request.finished_at).total_seconds() > keep_seconds
+            ):
+                del requests[request_id]
+        if not requests:
+            self.background_requests.pop(client_id, None)
 
     def _install_disconnect_callback(
         self, session: ClientSession, connection: Any, key: int
