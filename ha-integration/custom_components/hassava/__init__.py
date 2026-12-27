@@ -36,6 +36,8 @@ from .hub import HassavaHub
 
 _LOGGER = logging.getLogger(__name__)
 
+ERR_NOT_SET_UP = "hassava is not set up"
+
 # Each schema declares its own "type" literal: on HA 2026.12 (probatio)
 # undeclared keys are rejected, so a schema without "type" refuses every
 # message ("not a valid option at 'type'"). Found against a real HA.
@@ -89,7 +91,7 @@ def _handle_register(hass: HomeAssistant, connection, msg: dict) -> None:
     """Register a client: create or update its HA device and session."""
     hub = _get_hub(hass)
     if hub is None:
-        connection.send_error(msg["id"], "not_loaded", "hassava is not set up")
+        connection.send_error(msg["id"], "not_loaded", ERR_NOT_SET_UP)
         return
     # The session belongs to the HA user behind this connection (spec 02).
     user = getattr(connection, "user", None)
@@ -115,7 +117,7 @@ def _handle_subscribe(hass: HomeAssistant, connection, msg: dict) -> None:
     """Subscribe a registered client to commands pushed as events."""
     hub = _get_hub(hass)
     if hub is None:
-        connection.send_error(msg["id"], "not_loaded", "hassava is not set up")
+        connection.send_error(msg["id"], "not_loaded", ERR_NOT_SET_UP)
         return
     session = hub.session_for_connection(connection)
     if session is None:
@@ -155,7 +157,7 @@ def _handle_background_ack(hass: HomeAssistant, connection, msg: dict) -> None:
     connection.send_result(msg["id"])
 
 
-async def _handle_ask_background(hass: HomeAssistant, call) -> None:
+def _handle_ask_background(hass: HomeAssistant, call) -> None:
     """HA action hassava.ask_background: start a background request.
 
     The request is bound to the HA user behind the call; the answer goes
@@ -163,7 +165,7 @@ async def _handle_ask_background(hass: HomeAssistant, call) -> None:
     """
     hub = _get_hub(hass)
     if hub is None:
-        raise HomeAssistantError("hassava is not set up")
+        raise HomeAssistantError(ERR_NOT_SET_UP)
     hub.start_background(
         call.data["device_id"],
         call.data["query"],
@@ -203,7 +205,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # handler looks the hub up at call time and refuses when the
         # integration is not set up.
         async def _ask_background(call) -> None:
-            await _handle_ask_background(hass, call)
+            _handle_ask_background(hass, call)
 
         hass.services.async_register(
             DOMAIN,

@@ -424,9 +424,7 @@ class HassavaHub:
         (spec 07).
         """
         self._drop_expired(session.client_id)
-        for request in list(
-            self.background_requests.get(session.client_id, {}).values()
-        ):
+        for request in self.background_requests.get(session.client_id, {}).values():
             if request.status == BACKGROUND_STATUS_RUNNING:
                 self._send_pending(session, request)
             else:
@@ -456,13 +454,15 @@ class HassavaHub:
             return
         keep_seconds = self._keep_answers_seconds()
         now = datetime.now(timezone.utc)
-        for request_id, request in list(requests.items()):
-            if (
-                request.status != BACKGROUND_STATUS_RUNNING
-                and request.finished_at is not None
-                and (now - request.finished_at).total_seconds() > keep_seconds
-            ):
-                del requests[request_id]
+        expired = [
+            request_id
+            for request_id, request in requests.items()
+            if request.status != BACKGROUND_STATUS_RUNNING
+            and request.finished_at is not None
+            and (now - request.finished_at).total_seconds() > keep_seconds
+        ]
+        for request_id in expired:
+            del requests[request_id]
         if not requests:
             self.background_requests.pop(client_id, None)
 
