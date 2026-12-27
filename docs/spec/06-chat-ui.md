@@ -207,6 +207,50 @@ improvements come first (SPEC.md). Area: `app`.
   description, which hassava does not provide; the assistant sheet targets
   Android 12 and later.
 
+## Watch assistant (Wear OS device assistant)
+
+Added 2026-12-27 (issue #48, decisions with the owner the same day).
+Milestone: 6 (watch app, pulled ahead of milestone 5). Area: `watch`.
+
+- **Device assistant.** The watch app registers as an Android voice
+  interaction service (`WearVoiceInteractionService` plus
+  `WearAssistantSessionService` in `apps/wear/src/main/AndroidManifest.xml`,
+  described in `res/xml/voice_interaction_service.xml`), mirroring the phone
+  app (issue #33). The user picks it under the Wear OS device assistant
+  setting; whether Wear OS offers the app there and which button long-press
+  launches it is verified on the real watch (spec 00 tests D5 and D6).
+- **Full-screen session.** The session (`WearAssistantSession`) opens
+  full-screen — no bottom-sheet metaphor on Wear OS — with the Listening
+  status, transcript, reply text and a Cancel button. No chat thread, no
+  typed input, no hold-to-talk button: the invocation itself starts the run.
+- **Listen on invocation.** When the system assistant gesture shows the
+  session, it starts a voice run immediately (like the phone since issue
+  #35). Auto-listen is skipped when no valid HA profile is stored or the
+  microphone permission is missing. On a cold start the run starts once the
+  shared connection leaves DISCONNECTED. While any run is active or a reply
+  plays, auto-listen refuses (spec 01: one run at a time).
+- **One shared connection.** The session and the main screen share the
+  single process-wide HA connection (`WearHaConnection`, spec 01: one
+  connection, one login), reference counted. The session carries its own
+  owner token for run retraction, so it never cancels the main screen's run
+  (issue #33 pattern, spec 01 § State machine).
+- **Hiding counts as closing.** Hiding the session retracts its own run and
+  releases its hold on the shared connection, so a hidden session never
+  dispatches a command. A pending auto-listen is cancelled on hide.
+- **Microphone while shown.** The session service promotes itself to a
+  microphone foreground service while the session is visible, mirroring the
+  phone (spec 06 § Assistant sheet). Whether Wear OS rejects a while-in-use
+  microphone grant for a full-screen voice interaction session is untested
+  (spec 00 D5/D6); the promotion is kept so microphone access works
+  regardless.
+- **Settings entry.** The main screen carries a "Set as device assistant"
+  button that opens the system's voice input settings
+  (`android.settings.VOICE_INPUT_SETTINGS`), so the user can pick hassava as
+  the device assistant app. Which settings screen Wear OS exposes is
+  recorded by spec 00 test D5.
+- **After the reply.** Left open for now; mirrors whatever issue #43 decides
+  for the phone.
+
 ## Acceptance criteria
 
 - [ ] Spoken and typed messages both appear in the thread with their replies

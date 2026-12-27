@@ -72,6 +72,7 @@ docs/spec/        these specs
 - [x] V Typed input as an alternative
 - [x] V Chat UI: one session-only thread with a clear action, see `06-chat-ui.md`
 - [ ] V Android: invoke as the device assistant — a partial bottom sheet over the current app that starts listening on invocation, see `06-chat-ui.md` § Assistant sheet
+- [ ] V Wear OS: invoke as the device assistant — a full-screen session that starts listening on invocation, see `06-chat-ui.md` § Watch assistant
 - [x] V Follow-up questions in the same conversation
 - [x] V Cancel or interrupt a reply
 - [x] V English and Dutch, through the existing assistant
