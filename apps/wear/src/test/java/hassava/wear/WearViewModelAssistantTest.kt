@@ -27,9 +27,9 @@ import kotlin.test.assertTrue
  * Tests for the watch app's assistant invocation (issue #48): the ASSIST
  * intent opens the main activity, which starts listening immediately through
  * [WearViewModel.onAssistantInvocation]. Auto-listen is skipped without a
- * profile or microphone permission, waits for a cold connection, refuses
- * during an active run or playing reply, and is cancelled when the screen
- * stops.
+ * profile, microphone permission or the device-assistant role, waits for a
+ * cold connection (visibly and cancellably), refuses during an active run or
+ * playing reply, and is cancelled when the screen stops.
  */
 class WearViewModelAssistantTest {
 
@@ -80,16 +80,18 @@ class WearViewModelAssistantTest {
         assertEquals(AssistStatus.DISCONNECTED, vm.uiState.value.status)
 
         // The invocation waits for the connection instead of starting a run
-        // that admission would refuse.
+        // that admission would refuse, and the wait shows in the UI state.
         vm.onAssistantInvocation()
         runCurrent()
         assertTrue(transport.sentTexts().none { it.contains("assist_pipeline/run") })
+        assertTrue(vm.uiState.value.autoListenPending)
 
-        // Authenticated: the run starts right away.
+        // Authenticated: the run starts right away and the wait clears.
         transport.serverSends("""{"type":"auth_ok","ha_version":"2026.1.0"}""")
         runCurrent()
         awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
         awaitUntil { vm.uiState.value.status == AssistStatus.LISTENING }
+        assertFalse(vm.uiState.value.autoListenPending)
     }
 
     @Test
@@ -176,7 +178,49 @@ class WearViewModelAssistantTest {
     }
 
     @Test
-    fun toggleStartsThenStopsListening() = runTest {
+    fun invocationWithoutAssistantRoleDoesNotListen() =
+        runWearTest(assistantRoleHeld = { false }) { factory, vm, store ->
+            connect(store, vm, factory)
+
+            // Any app can fire an explicit ASSIST intent at the exported
+            // activity; the invocation is only honoured while the user
+            // picked hassava as the device assistant (CodeRabbit review,
+            // PR #52).
+            vm.onAssistantInvocation()
+            runCurrent()
+            assertEquals(AssistStatus.IDLE, vm.uiState.value.status)
+            assertTrue(factory.transports.last().sentTexts().none { it.contains("assist_pipeline/run") })
+            assertFalse(vm.uiState.value.autoListenPending)
+        }
+
+    @Test
+    fun cancelWithdrawsPendingAutoListen() = runWearTest { factory, vm, store ->
+        // Cold start with the invocation waiting for the connection.
+        store.putAll(mapOf(ProfileKeys.URL to "http://ha.local:8123", ProfileKeys.TOKEN to "TOKEN"))
+        vm.onScreenStart()
+        runCurrent()
+        val transport = factory.transports.last()
+        transport.serverSends("""{"type":"auth_required","ha_version":"2026.1.0"}""")
+        runCurrent()
+        vm.onAssistantInvocation()
+        runCurrent()
+
+        // The wait is visible in the UI state (CodeRabbit review, PR #52).
+        assertTrue(vm.uiState.value.autoListenPending)
+
+        // Cancel withdraws the queued invocation: the recovering connection
+        // never starts a run.
+        vm.cancel()
+        runCurrent()
+        assertFalse(vm.uiState.value.autoListenPending)
+        transport.serverSends("""{"type":"auth_ok","ha_version":"2026.1.0"}""")
+        runCurrent()
+        runCurrent()
+        assertTrue(transport.sentTexts().none { it.contains("assist_pipeline/run") })
+    }
+
+    @Test
+    fun startThenStopTalking() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         try {
             val factory = FakeTransportFactory()
@@ -210,15 +254,17 @@ class WearViewModelAssistantTest {
             runCurrent()
             assertEquals(AssistStatus.IDLE, vm.uiState.value.status)
 
-            // First tap: starts listening (issue #48, tap-to-toggle).
-            vm.toggleTalking()
+            // First tap: starts listening (issue #48, tap-to-toggle; the
+            // button sends an explicit start or stop from the rendered
+            // state — CodeRabbit review, PR #52).
+            assertTrue(vm.startTalking())
             runCurrent()
             awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
             awaitUntil { vm.uiState.value.status == AssistStatus.LISTENING }
             assertFalse(audioInput.stopped)
 
             // Second tap: stops the audio input, sending the speech.
-            vm.toggleTalking()
+            vm.stopTalking()
             runCurrent()
             assertTrue(audioInput.stopped)
             vm.cancel()
@@ -229,7 +275,7 @@ class WearViewModelAssistantTest {
     }
 
     @Test
-    fun toggleWhileSpeakingInterruptsReply() =
+    fun startWhileSpeakingInterruptsReply() =
         runWearTest(audioInputFactory = { OpenAudioInput() }) { factory, vm, store ->
             val transport = connect(store, vm, factory)
 
@@ -262,7 +308,7 @@ class WearViewModelAssistantTest {
 
             // A tap while speaking interrupts the reply and starts a new run
             // (spec 01: starting to talk stops playback).
-            vm.toggleTalking()
+            assertTrue(vm.startTalking())
             runCurrent()
             awaitUntil { transport.sentTexts().count { it.contains("assist_pipeline/run") } >= 2 }
             vm.cancel()
@@ -272,6 +318,7 @@ class WearViewModelAssistantTest {
     /** Runs [block] with the ViewModel on a shared test connection. */
     private fun runWearTest(
         micPermission: () -> Boolean = { true },
+        assistantRoleHeld: () -> Boolean = { true },
         audioInputFactory: () -> hassava.core.AudioInput = { FakeAudioInput() },
         block: suspend TestScope.(factory: FakeTransportFactory, vm: WearViewModel, store: FakeStore) -> Unit,
     ) = runTest {
@@ -294,6 +341,7 @@ class WearViewModelAssistantTest {
                 audioInputFactory = audioInputFactory,
                 audioOutputFactory = { FakeAudioOutput() },
                 micPermissionGranted = micPermission,
+                assistantRoleHeld = assistantRoleHeld,
             )
             block(factory, vm, store)
         } finally {

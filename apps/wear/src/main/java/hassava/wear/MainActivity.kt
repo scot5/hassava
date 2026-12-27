@@ -25,7 +25,14 @@ class MainActivity : ComponentActivity() {
         setContent {
             WearApp(viewModel)
         }
-        handleAssistIntent(intent)
+        // Handle the launch intent only on fresh creation: after a
+        // configuration change getIntent() still returns the consumed
+        // ASSIST intent, and replaying it would start another voice run
+        // without a new invocation (CodeRabbit review, PR #52). Fresh
+        // ASSIST events keep arriving through onNewIntent.
+        if (savedInstanceState == null) {
+            handleAssistIntent(intent)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {

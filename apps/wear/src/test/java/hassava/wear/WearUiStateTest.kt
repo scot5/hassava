@@ -19,6 +19,7 @@ class WearUiStateTest {
         assertNull(state.replyText)
         assertNull(state.error)
         assertFalse(state.waitingForConnection)
+        assertFalse(state.autoListenPending)
     }
 
     @Test
@@ -70,5 +71,15 @@ class WearUiStateTest {
             waitingForConnection = true,
         )
         assertTrue(state.waitingForConnection)
+    }
+
+    @Test
+    fun autoListenPendingFlag() {
+        val state = WearUiState(
+            hasConfig = true,
+            status = AssistStatus.DISCONNECTED,
+            autoListenPending = true,
+        )
+        assertTrue(state.autoListenPending)
     }
 }

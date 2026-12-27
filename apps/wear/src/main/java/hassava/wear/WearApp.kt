@@ -113,7 +113,7 @@ private fun TalkScreen(state: WearUiState, viewModel: WearViewModel) {
 
         // Status line
         val statusLabel = when {
-            state.waitingForConnection -> "Waiting for connection…"
+            state.waitingForConnection || state.autoListenPending -> "Waiting for connection…"
             state.status == AssistStatus.LISTENING -> "Listening…"
             state.status == AssistStatus.PROCESSING -> "Processing…"
             state.status == AssistStatus.SPEAKING -> "Speaking…"
@@ -166,9 +166,14 @@ private fun TalkScreen(state: WearUiState, viewModel: WearViewModel) {
         // a tap starts listening, a second tap stops and sends. Replaces the
         // hold-to-talk button of issue #46 — holding felt awkward on the
         // watch. The second tap stays the end-of-speech signal; on-device
-        // VAD (issue #49) serves raise to talk, not tap mode.
+        // VAD (issue #49) serves raise to talk, not tap mode. The tap sends
+        // an explicit start or stop decided from this rendered state, so a
+        // tap meant to stop a run that already ended cannot start a new
+        // recording (CodeRabbit review, PR #52).
+        val waiting = state.waitingForConnection || state.autoListenPending
         val talkLabel = when {
             listening -> "Listening… (tap to stop)"
+            waiting -> "Waiting for connection…"
             state.status == AssistStatus.SPEAKING -> "Tap to interrupt"
             busy -> "Processing…"
             else -> "Tap to talk"
@@ -180,13 +185,17 @@ private fun TalkScreen(state: WearUiState, viewModel: WearViewModel) {
                         Manifest.permission.RECORD_AUDIO,
                     ) == PackageManager.PERMISSION_GRANTED
                 ) {
-                    viewModel.toggleTalking()
+                    if (listening) {
+                        viewModel.stopTalking()
+                    } else {
+                        viewModel.startTalking()
+                    }
                 } else {
                     permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                 }
             },
             modifier = Modifier.fillMaxWidth(),
-            enabled = !busy || listening || state.status == AssistStatus.SPEAKING,
+            enabled = !waiting && (!busy || listening || state.status == AssistStatus.SPEAKING),
         ) {
             Text(talkLabel)
         }
@@ -228,8 +237,9 @@ private fun TalkScreen(state: WearUiState, viewModel: WearViewModel) {
             }
         }
 
-        // Cancel button (visible while a run is active)
-        if (busy || state.waitingForConnection) {
+        // Cancel button (visible while a run is active or an invocation
+        // waits for the connection)
+        if (busy || waiting) {
             Button(
                 onClick = viewModel::cancelEverything,
                 modifier = Modifier.fillMaxWidth(),
