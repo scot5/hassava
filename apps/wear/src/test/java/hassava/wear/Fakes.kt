@@ -105,3 +105,53 @@ class FakeAudioOutput : AudioOutput {
         // No-op: nothing is playing in the fake.
     }
 }
+
+/** Scriptable [VadDetector]: returns the queued probabilities, then 0. */
+class FakeVadDetector(probabilities: List<Float>) : VadDetector {
+    private val queue = ArrayDeque(probabilities)
+    var resetCount = 0
+
+    override fun process(samples: ShortArray): Float =
+        if (queue.isEmpty()) 0f else queue.removeFirst()
+
+    override fun reset() {
+        resetCount++
+    }
+
+    override fun close() {}
+}
+
+/**
+ * Recording [RaiseSessionActions] for the raise-to-talk tests (issue #49).
+ * The microphone chunk listener and the run-finished callback are captured
+ * here so a test can drive the session.
+ */
+class FakeRaiseActions : RaiseSessionActions {
+    val calls = mutableListOf<String>()
+    var chunkListener: ((ByteArray) -> Unit)? = null
+    var runFinished: (() -> Unit)? = null
+    var micFailure: Boolean = false
+
+    override fun lightScreen() { calls.add("lightScreen") }
+    override fun releaseScreen() { calls.add("releaseScreen") }
+    override fun vibrate() { calls.add("vibrate") }
+
+    override fun openMic(onChunk: (ByteArray) -> Unit): AudioInput {
+        calls.add("openMic")
+        if (micFailure) throw IllegalStateException("recorder failed")
+        chunkListener = onChunk
+        return FakeAudioInput()
+    }
+
+    override fun closeMic(input: AudioInput) { calls.add("closeMic") }
+    override fun acquireConnection() { calls.add("acquire") }
+    override fun releaseConnection() { calls.add("release") }
+
+    override fun startRun(input: AudioInput, onFinished: () -> Unit) {
+        calls.add("startRun")
+        runFinished = onFinished
+    }
+
+    override fun cancelRun() { calls.add("cancelRun") }
+    override fun switchItselfOff() { calls.add("switchItselfOff") }
+}

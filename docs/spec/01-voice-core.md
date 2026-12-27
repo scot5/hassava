@@ -15,7 +15,7 @@ Shared Kotlin Multiplatform module. No UI and no direct platform calls. Targets:
 - Sign in through HA's OAuth flow. A long-lived token is acceptable for early development only.
 - Store tokens in the platform's secure storage, never in plain files or logs.
 - Early development (milestone 2 app): the app takes the HA URL and a long-lived token in a settings screen and keeps them in the platform's secure storage (Android: EncryptedSharedPreferences, see `apps/android`), written as one committed profile so a partial write cannot pair a new endpoint with an old token. OAuth sign-in replaces the long-lived token later.
-- **Wear OS sign-in (issue #46, owner decision 2026-12-27):** the watch has no typed settings screen. The phone app pushes the HA URL and long-lived token to the paired watch over the Wear OS data layer (path `/hassava/config`); the watch keeps them in its secure storage as one committed profile. Sent only to the paired watch; the token is never logged. The watch connects directly to HA over WebSocket, on demand while the app is visible (no permanent connection yet; the E4 battery drain of an open socket is untested, spec 00).
+- **Wear OS sign-in (issue #46, owner decision 2026-12-27):** the watch has no typed settings screen. The phone app pushes the HA URL and long-lived token to the paired watch over the Wear OS data layer (path `/hassava/config`); the watch keeps them in its secure storage as one committed profile. Sent only to the paired watch; the token is never logged. The watch connects directly to HA over WebSocket, on demand while the app is visible (no permanent connection yet; the E4 battery drain of an open socket is untested, spec 00). Raise to talk (issue #49) is the exception: it acquires the shared connection on a raise and releases it when the session ends — connect on raise, not a permanent connection (owner decision 2026-12-27).
 - Support a local and a remote URL and pick whichever is reachable.
 - Reconnect automatically with increasing delay, then register again. Registration is the `hassava/register` command of spec 02, sent right after auth and then again every 5 minutes while the connection stays up — an integration reload drops the sessions while the client's socket stays open, and only a fresh register restores command delivery. A register or subscribe whose acknowledgement is lost is retried with a fresh message id (HA records both before it answers), and a failed register or subscribe is retried at the next interval, so an integration installed or re-enabled while the socket stays open starts working without a reconnect. Registration must not delay the voice loop, and its failure (integration not installed) leaves the voice loop working.
 - Command ids must strictly increase on the wire across one connection: HA rejects a message whose id is not greater than every previous one with `id_reuse`. Every numbered message — run starts, retirement unsubscribes, register, subscribe, command results — allocates its id and sends it under one lock, so allocation order and wire order always match. When starting a run retires an earlier one, the retirement's `unsubscribe_events` is sent first, so its command id is lower than the new run's id.
@@ -62,7 +62,7 @@ interface DeviceController { /* see 02-device-control.md */ }
 
 `AudioOutput.stop()` latches: after it has been called, `play()` must not start playback — the stop check and the player registration are one atomic step in the implementation, so a stop that runs first refuses the playback and a stop that runs after always reaches the player. Callers use a fresh output per run. This is what makes "a queued reply cannot start playback after Cancel returns" hold even when the run loop passed its currency check just before the cancel.
 
-Implemented for Android in `apps/android`: `AndroidAudioInput` (AudioRecord, 16 kHz mono PCM chunks), `AndroidAudioOutput` (MediaPlayer), `AndroidSecureStore` (EncryptedSharedPreferences), and since milestone 3 `AndroidDeviceController` (volume on the music stream, spec 02). Since issue #37, `VadAudioInput` wraps `AndroidAudioInput` with on-device Silero VAD (TFLite) silence detection; since issue #38 it is wired into the talk button of both the main screen and the assistant sheet, where it ends tap-mode runs on silence (spec 06 § Behaviour).
+Implemented for Android in `apps/android`: `AndroidAudioInput` (AudioRecord, 16 kHz mono PCM chunks), `AndroidAudioOutput` (MediaPlayer), `AndroidSecureStore` (EncryptedSharedPreferences), and since milestone 3 `AndroidDeviceController` (volume on the music stream, spec 02). Since issue #37, `VadAudioInput` wraps `AndroidAudioInput` with on-device Silero VAD (TFLite) silence detection; since issue #38 it is wired into the talk button of both the main screen and the assistant sheet, where it ends tap-mode runs on silence (spec 06 § Behaviour). The watch mirrors the VAD in `apps/wear` (`VadDetector`, `SileroVadDetector`, issue #49) for raise to talk, where `RaiseAudioInput` buffers the audio captured from the raise so the opening word is not cut off; a follow-up issue tracks sharing the VAD classes between the app modules instead of mirroring them.
 
 ## Errors the user must be able to tell apart
 
@@ -91,35 +91,40 @@ Results, 2026-12-25 (milestone 2, on device, tablet): pressing hold-to-talk whil
 
 ## Later: raise to talk (Wear OS)
 
-Raise the watch and speak, with no wake word or button.
+Raise the watch and speak, with no wake word or button. Implemented in `apps/wear` (issue #49) as `RaiseToTalkService`, with the session logic in `RaiseSessionController` and the VAD decision machine in `RaiseVad`. The flow below is corrected with the phase 0 findings (spec 00); the previous version assumed the microphone opens on screen-on, which phase 0 showed does not happen on this watch.
 
 ### Flow
 
-1. The user turns the feature on in the app, which starts a microphone foreground service while the app is visible.
-2. The service waits for the screen to become interactive. **The microphone is closed while waiting.**
-3. On screen-on, open the microphone and run a small on-device speech detector, such as Silero VAD.
-4. No speech within the window (default 2 seconds): close the microphone. Nothing leaves the watch.
-5. Speech detected: vibrate briefly, start an Assist run and send the buffered audio first, so the opening words are not lost.
-6. Close the microphone at the end of speech, on cancel, or when the wrist drops.
+1. The user turns the feature on in the app (off by default), which starts a microphone foreground service with a visible notification. The service waits for the **wake-up tilt sensor** (the hidden `TYPE_WRIST_TILT_GESTURE`, type 26) with the watch setting **Tilt to wake turned off** — with it on, the low-power chip holds the sensor events back (spec 00 B1). **The microphone is closed while waiting.** Screen-on events never fire on a raise (B1), so they are not used.
+2. On a raise signal (`values[0] == 1`; any other value is the wrist going down, B1): the app **lights the screen itself** (a `SCREEN_BRIGHT_WAKE_LOCK or ACQUIRE_CAUSES_WAKEUP` wake lock; worked 5 of 5 raises, 0.11 to 0.17 s after the signal), opens the microphone, starts the on-device Silero VAD and **acquires the HA connection** (connect on raise, owner decision 2026-12-27). Audio captured from the raise is buffered.
+3. No speech within the window (default 2 s): close the microphone, release the connection and the screen. Nothing leaves the watch.
+4. Speech detected: vibrate briefly, start the Assist run and send the buffered audio first, so the opening word is not lost. First audio came a median 0.19 s after the raise signal over a full day (B4). If the connection is still pending when the user finishes, the transmission stays pending and sends when the run gets there (the core waits for the connection before registering, § State machine).
+5. Close the microphone at the end of speech (2 s of silence per the VAD), on cancel, or when the wrist drops (the tilt sensor reports it, B1); the run then completes with the captured audio. The session ends when the run ends.
 
 ### Rules
 
-- Off by default. Tap-to-talk (a toggle: tap to start, tap to stop and send) always remains available through the app and a tile. On the watch, tap-to-toggle replaces the original hold-to-talk design (owner decision 2026-12-27, issue #48); on the phone, both tap-to-talk and hold-to-talk are available (issue #38).
-- Do not listen when the watch is off the wrist, charging, in theater or bedtime mode, or in a call.
-- Offer a pause option and a battery level below which it switches itself off.
-- A screen-on from a touch or a notification is not a raise. Ignore it where the watch allows telling them apart.
-- Speech near the watch may be somebody else talking. Show clearly that it is listening, and make cancelling one tap.
+- Off by default. Tap-to-toggle (a toggle: tap to start, tap to stop and send) always remains available through the app and a tile. On the watch, tap-to-toggle replaces the original hold-to-talk design (owner decision 2026-12-27, issue #48); on the phone, both tap-to-talk and hold-to-talk are available (issue #38). The second tap stays the end-of-speech signal in tap mode; the on-device VAD serves raise to talk.
+- Do not listen when the watch is off the wrist (off-body sensor; its value mapping is documented but unverified — spec 00 B6, issue #50; an absent sensor fails open), charging, or in a call. Theater and bedtime mode hold back raise-to-wake at the system level, so no raise signal arrives in them (owner observation 2026-12-27; verification is spec 00 B6, issue #50).
+- The app toggle is the pause option. A battery level below 20% (owner decision 2026-12-27), discharging, switches the feature itself off.
+- A screen-on from a touch or a notification is not a raise: only tilt sensor events start a session, so screen-on events are ignored entirely.
+- Speech near the watch may be somebody else talking. The screen lights and the watch vibrates when speech starts, and cancelling is one tap (the app's Cancel button cancels an active raise session too).
 - Commands such as PC shutdown keep their countdown, which limits the damage of a false trigger.
+- Accelerometer-based raise detection is forbidden (spec 00 E3: the CPU never slept, about 5.5% an hour).
+- One run at a time: a raise during an active run (tap-to-talk or a previous raise) is ignored (§ State machine).
 
-### Test first
+### Phase 0 results behind this design (spec 00)
 
-Build a throwaway prototype on the real watch before the full feature:
+- A2 to A4: a microphone foreground service records with the app closed and the screen off, reopens the microphone after 1, 10 and 60 minutes idle and survives a night.
+- B1: screen-on events never fire on a raise; the wake-up tilt sensor works with Tilt to wake off and also reports the wrist going down; the app lighting the screen itself worked 5 of 5 raises, 0.11 to 0.17 s after the signal.
+- B4: first audio a median 0.19 s after the raise signal (129 raises over a full day).
+- E3: accelerometer detection kept the CPU awake (about 5.5% an hour) — not used.
 
-- Can the service reopen the microphone from the background after hours of idling?
-- Does Wear OS stop the service, and does it recover? After a reboot the user may have to open the app again.
-- How does screen-on behave with the always-on display enabled?
-- How long from raising the wrist until audio is captured?
-- Battery use over a full day, with the feature on and off. Early guesses are under 1% a day idle and a few percent with about 100 raises; neither is measured.
+### Still open (on device, tracked in issue #50)
+
+- B5: whether on-device speech detection works well on the watch.
+- B6: off-wrist, charging and mode detection.
+- E1 to E4: the battery cost over a full day against the baseline and the agreed acceptable cost; E2 (service idle, microphone closed) is this feature's idle state.
+- A5, A6: service recovery after low memory and after a reboot (after a reboot the user may have to open the app again).
 
 ### Acceptance criteria
 
@@ -127,6 +132,8 @@ Build a throwaway prototype on the real watch before the full feature:
 - [ ] Raising it in silence sends no audio
 - [ ] The first word is not cut off
 - [ ] It still works after a full day of wear
+- [ ] The battery cost over a full day is measured against the E1 baseline and compared with the agreed acceptable cost
+- [ ] Off by default, and tap-to-talk stays available through the app
 
 ## Later: wake word
 

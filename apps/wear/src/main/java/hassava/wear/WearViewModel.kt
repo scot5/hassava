@@ -27,6 +27,11 @@ data class WearUiState(
     val error: String? = null,
     val warning: String? = null,
     val waitingForConnection: Boolean = false,
+    /** Raise to talk (issue #49): the toggle is shown when the control is
+     * wired; enabled mirrors the stored setting, including the automatic
+     * battery cutoff. */
+    val raiseToTalkAvailable: Boolean = false,
+    val raiseToTalkEnabled: Boolean = false,
 )
 
 /**
@@ -36,9 +41,10 @@ data class WearUiState(
  *
  * Tap-to-toggle (owner decision 2026-12-27, issue #48): a tap starts
  * listening, a second tap stops and sends the audio. Hold-to-talk felt
- * awkward on the watch; without on-device VAD (which belongs to #49) the
- * second tap is the end-of-speech signal. The assistant invocation (ASSIST
- * intent) starts listening immediately — the first tap is already done.
+ * awkward on the watch; the second tap stays the end-of-speech signal (the
+ * on-device VAD of issue #49 serves raise to talk, not tap mode). The
+ * assistant invocation (ASSIST intent) starts listening immediately — the
+ * first tap is already done.
  *
  * The HA connection is shared process-wide through [WearHaConnection].
  * The connection is bound to screen visibility, not to this ViewModel's
@@ -56,6 +62,8 @@ class WearViewModel(
     /** True when the microphone permission is granted; injected so the
      * unit tests run on the JVM with fakes (issue #48). */
     private val micPermissionGranted: () -> Boolean = { true },
+    /** Raise to talk (issue #49); null in tests that do not cover it. */
+    private val raiseToTalk: RaiseToTalkControl? = null,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(WearUiState())
@@ -113,6 +121,16 @@ class WearViewModel(
                 if (c !== previous) {
                     previous = c
                     refreshConfig()
+                }
+            }
+        }
+        // Raise to talk (issue #49): mirror the stored setting, so the
+        // automatic battery cutoff shows up in the toggle too.
+        raiseToTalk?.let { control ->
+            _uiState.update { it.copy(raiseToTalkAvailable = true) }
+            viewModelScope.launch {
+                control.enabled.collect { on ->
+                    _uiState.update { it.copy(raiseToTalkEnabled = on) }
                 }
             }
         }
@@ -204,8 +222,8 @@ class WearViewModel(
      * Tap-to-toggle (issue #48, owner decision 2026-12-27): a tap while
      * listening stops the audio input and sends the speech; a tap in any
      * other state starts a voice run (interrupting a playing reply, spec 01).
-     * Without on-device VAD (which belongs to #49) the second tap is the
-     * end-of-speech signal.
+     * The second tap stays the end-of-speech signal; the on-device VAD of
+     * issue #49 serves raise to talk, not tap mode.
      */
     fun toggleTalking() {
         if (connection.state.value.status == AssistStatus.LISTENING) {
@@ -265,7 +283,9 @@ class WearViewModel(
         currentInput?.stop()
     }
 
-    /** Cancel (spec 01): works from every active state. */
+    /** Cancel (spec 01): works from every active state. Cancels this
+     * screen's run; a raise-to-talk session started while the app was
+     * closed keeps running (it is not this screen's run). */
     fun cancel() {
         voiceRunJob?.cancel()
         voiceRunJob = null
@@ -273,6 +293,23 @@ class WearViewModel(
         currentInput = null
         clearWaiting()
         connection.currentClient()?.cancelActiveRun(runOwner)
+    }
+
+    /**
+     * The Cancel button: cancels this screen's run and any active
+     * raise-to-talk session (issue #49, spec 01 § Later: raise to talk §
+     * Rules: cancelling is one tap). [onScreenStop] keeps calling [cancel]
+     * only, so closing the app does not kill a raise session.
+     */
+    fun cancelEverything() {
+        cancel()
+        ActiveRaiseSession.cancel()
+    }
+
+    /** Raise to talk toggle (issue #49). The UI asks for the microphone
+     * and notification permissions before enabling. */
+    fun setRaiseToTalkEnabled(on: Boolean) {
+        raiseToTalk?.setEnabled(on)
     }
 
     private fun handleRunEvent(event: PipelineEvent) {
@@ -314,6 +351,7 @@ class WearViewModel(
                         android.Manifest.permission.RECORD_AUDIO,
                     ) == android.content.pm.PackageManager.PERMISSION_GRANTED
                 },
+                raiseToTalk = AndroidRaiseToTalkControl(context),
             )
         }
     }

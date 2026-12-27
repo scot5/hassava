@@ -2,6 +2,7 @@ package hassava.wear
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -35,8 +36,8 @@ import hassava.core.AssistStatus
  *
  * Tap-to-toggle (issue #48, owner decision 2026-12-27): a tap starts
  * listening, a second tap stops and sends. Hold-to-talk felt awkward on
- * the watch. Without on-device VAD (which belongs to #49) the second tap
- * is the end-of-speech signal.
+ * the watch. The second tap stays the end-of-speech signal; on-device VAD
+ * arrived with raise to talk (issue #49) but does not change tap mode.
  */
 @Composable
 fun WearApp(viewModel: WearViewModel) {
@@ -76,6 +77,14 @@ private fun TalkScreen(state: WearUiState, viewModel: WearViewModel) {
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { }
+    // Raise to talk (issue #49): enabling needs the microphone permission
+    // and, on Android 13+, the notification permission for the foreground
+    // service's notification.
+    val raisePermissionsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { granted ->
+        if (granted.all { it.value }) viewModel.setRaiseToTalkEnabled(true)
+    }
     val listening = state.status == AssistStatus.LISTENING
     val busy = listening ||
         state.status == AssistStatus.PROCESSING ||
@@ -156,8 +165,8 @@ private fun TalkScreen(state: WearUiState, viewModel: WearViewModel) {
         // Tap-to-toggle talk button (issue #48, owner decision 2026-12-27):
         // a tap starts listening, a second tap stops and sends. Replaces the
         // hold-to-talk button of issue #46 — holding felt awkward on the
-        // watch. Without on-device VAD (#49) the second tap is the
-        // end-of-speech signal.
+        // watch. The second tap stays the end-of-speech signal; on-device
+        // VAD (issue #49) serves raise to talk, not tap mode.
         val talkLabel = when {
             listening -> "Listening… (tap to stop)"
             state.status == AssistStatus.SPEAKING -> "Tap to interrupt"
@@ -182,10 +191,47 @@ private fun TalkScreen(state: WearUiState, viewModel: WearViewModel) {
             Text(talkLabel)
         }
 
+        // Raise to talk (issue #49): off by default; raising the wrist and
+        // speaking runs a command with no button. Needs the watch setting
+        // Tilt to wake turned off (spec 00 B1).
+        if (state.raiseToTalkAvailable) {
+            Button(
+                onClick = {
+                    if (state.raiseToTalkEnabled) {
+                        viewModel.setRaiseToTalkEnabled(false)
+                    } else {
+                        val permissions = buildList {
+                            add(Manifest.permission.RECORD_AUDIO)
+                            if (Build.VERSION.SDK_INT >= 33) {
+                                add(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        }
+                        raisePermissionsLauncher.launch(permissions.toTypedArray())
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                colors = if (state.raiseToTalkEnabled) {
+                    ButtonDefaults.primaryButtonColors()
+                } else {
+                    ButtonDefaults.secondaryButtonColors()
+                },
+            ) {
+                Text(if (state.raiseToTalkEnabled) "Raise to talk: on" else "Raise to talk: off")
+            }
+            if (state.raiseToTalkEnabled) {
+                Text(
+                    text = "Keep Tilt to wake off in the watch settings.",
+                    style = MaterialTheme.typography.caption2,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+
         // Cancel button (visible while a run is active)
         if (busy || state.waitingForConnection) {
             Button(
-                onClick = viewModel::cancel,
+                onClick = viewModel::cancelEverything,
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.secondaryButtonColors(),
             ) {
