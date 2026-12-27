@@ -37,6 +37,36 @@ internal class DeniedAudioInput : AudioInput {
     }
 }
 
+/** Fake microphone whose recorder fails with an ordinary exception, like
+ * AndroidAudioInput does when AudioRecord.read returns a negative value. */
+internal class FailingAudioInput : AudioInput {
+    override fun start(): Flow<ByteArray> = flow {
+        throw IllegalStateException("AudioRecord.read failed: -3")
+    }
+
+    override fun stop() {
+        // Nothing to stop: start() always fails before any recording begins.
+    }
+}
+
+/** Fake microphone that fails on demand with an ordinary exception, so a
+ * test can time the failure against the connection recovery. */
+internal class FailOnCommandAudioInput : AudioInput {
+    private val failSignal = CompletableDeferred<Throwable>()
+
+    override fun start(): Flow<ByteArray> = flow {
+        throw failSignal.await()
+    }
+
+    fun fail(error: Throwable) {
+        failSignal.complete(error)
+    }
+
+    override fun stop() {
+        // Nothing to stop: the flow ends by failing or by cancellation.
+    }
+}
+
 /** Scriptable fake speaker: [play] suspends until [finishPlayback] or [stop]. */
 internal class FakeAudioOutput : AudioOutput {
     val played = mutableListOf<String>()

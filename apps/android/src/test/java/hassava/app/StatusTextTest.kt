@@ -56,4 +56,34 @@ class StatusTextTest {
             statusText(AssistStatus.LISTENING, "Hold to talk", tapModeActive = false),
         )
     }
+
+    @Test
+    fun tapModeWaitingForConnectionShowsTapToCancel() {
+        // Issue #67: a tap-mode run queued while the connection is down never
+        // reaches LISTENING (it has not registered), but a second tap still
+        // cancels it, so the button must say so.
+        assertEquals(
+            "Waiting… (tap to cancel)",
+            statusText(
+                AssistStatus.ERROR,
+                "Hold to talk",
+                tapModeActive = true,
+                waitingForConnection = true,
+            ),
+        )
+    }
+
+    @Test
+    fun waitingWithoutTapModeKeepsIdleLabel() {
+        // A typed run waiting for the connection does not change the button.
+        assertEquals(
+            "Hold to talk",
+            statusText(
+                AssistStatus.ERROR,
+                "Hold to talk",
+                tapModeActive = false,
+                waitingForConnection = true,
+            ),
+        )
+    }
 }

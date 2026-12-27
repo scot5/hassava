@@ -9,9 +9,11 @@ import hassava.core.PipelineEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.launch
 
 /**
@@ -232,9 +234,39 @@ class RunHost(
         // (issue #38). stopTalking (push-to-talk release) or the collector
         // ending clears it.
         _tapModeActive.value = true
+        // Tap mode ends when the AUDIO flow completes — the VAD endpointed,
+        // the no-speech timeout fired, or the input was stopped — not only
+        // when the whole run ends (issue #67). Offline, a run whose speech
+        // was captured stays pending for the connection, and the button must
+        // revert to its default state like after a push-to-talk release,
+        // with cancel living on the bubble. The identity guard keeps a
+        // retiring run's late completion from clearing a newer run's mode.
+        val observed = object : AudioInput by input {
+            override fun start(): Flow<ByteArray> =
+                input.start().onCompletion {
+                    if (currentInput === input) _tapModeActive.value = false
+                }
+        }
+        launchVoiceCollector(c, input, observed, bubbleId, token, generation)
+        return true
+    }
+
+    /**
+     * Collects one voice run's events into the thread ([startTalking]). The
+     * generation guard discards the events of a run that belongs to an
+     * earlier thread (spec 06).
+     */
+    private fun launchVoiceCollector(
+        c: HaClient,
+        input: AudioInput,
+        observed: AudioInput,
+        bubbleId: Long,
+        token: Any,
+        generation: Int,
+    ) {
         voiceRunJob = scope.launch {
             try {
-                c.runVoice(input, audioOutputFactory(), chatThread.conversationId, owner = runOwner)
+                c.runVoice(observed, audioOutputFactory(), chatThread.conversationId, owner = runOwner)
                     .collect { event ->
                         if (generation == threadGeneration) handleRunEvent(event, bubbleId, typed = false)
                     }
@@ -243,27 +275,29 @@ class RunHost(
                 // the core state already carries the error.
                 if (generation == threadGeneration) chatThread.appendError(e.error.toString())
             } finally {
-                // Backstop: a run whose collector ends without a terminal
-                // event still loses its cancel button. Scoped to this run's
-                // own bubble, so a retiring run cannot touch a newer run's.
-                finishBubble(bubbleId)
-                // The core's runVoice calls audioInput.stop() in its own
-                // finally, but awaitConnected() sits before that try: a run
-                // cancelled while waiting for the connection never reaches
-                // it (issue #38 review). Stop the input here as a backstop;
-                // stop() is idempotent, so a double call is safe.
-                input.stop()
-                if (currentInput === input) {
-                    currentInput = null
-                    // Only the owning run clears the tap-mode flag, so a
-                    // retiring collector cannot clear a replacement run's
-                    // state (issue #38 review).
-                    _tapModeActive.value = false
-                }
-                if (waitingRunToken === token) clearWaiting()
+                finishVoiceRun(input, bubbleId, token)
             }
         }
-        return true
+    }
+
+    /**
+     * Cleans up after a voice run's collector ends ([startTalking]).
+     * Backstop: a run whose collector ends without a terminal event still
+     * loses its cancel button, scoped to this run's own bubble, so a
+     * retiring run cannot touch a newer run's. The core's runVoice stops the
+     * input in its own finally on every exit path (issue #67); stop() is
+     * idempotent, so the backstop double call is safe. Only the owning run
+     * clears the tap-mode flag and the waiting slot, so a retiring collector
+     * cannot clear a replacement run's state (issue #38 review).
+     */
+    private fun finishVoiceRun(input: AudioInput, bubbleId: Long, token: Any) {
+        finishBubble(bubbleId)
+        input.stop()
+        if (currentInput === input) {
+            currentInput = null
+            _tapModeActive.value = false
+        }
+        if (waitingRunToken === token) clearWaiting()
     }
 
     fun stopTalking() {
