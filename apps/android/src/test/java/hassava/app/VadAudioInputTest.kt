@@ -307,6 +307,31 @@ class VadAudioInputTest {
     }
 
     @Test
+    fun externalStopFlagIsSetBeforeTheDelegateCanComplete() = runTest {
+        // PR #68 review follow-up: the external-stop flag must be written
+        // before delegate.stop(), so any completion the stop causes observes
+        // it on the flow thread. The fake completes its flow the moment stop()
+        // lands, with no chunk read; the check must still see the stop and
+        // surface NoSpeechDetected (issue #38).
+        val detector = FakeVadDetector(List(10) { 0.1f })
+        val delegate = ImmediateStopFakeAudioInput()
+        val input = VadAudioInput(delegate, detector)
+
+        val error = async {
+            assertFailsWith<HaException> {
+                input.start().collect { }
+            }
+        }
+        runCurrent() // the wrapper's flow starts; the delegate suspends
+        input.stop() // the flag is written before the delegate completes
+        runCurrent()
+
+        val exception = error.await()
+        assertEquals(HaError.NoSpeechDetected, exception.error)
+        assertTrue(detector.closed, "detector is closed on error")
+    }
+
+    @Test
     fun noSpeechTimeoutDoesNotFireInPushToTalkMode() = runTest {
         // Issue #38 review: in push-to-talk mode (autoEndpointEnabled =
         // false), the 5 s no-speech timeout must not end the run. The user
@@ -426,16 +451,14 @@ private class BufferedFakeChunkedAudioInput(private val totalChunks: Int) : Audi
 /**
  * Fake microphone that mimics [AndroidAudioInput]'s session registration
  * (PR #68 review): [start] suspends before the session exists — the IO
- * dispatcher hop — and [stop] reports through [StopAwareAudioInput]
- * whether it arrived before registration. Tests use it to time a stop
- * against the registration.
+ * dispatcher hop — and a [stop] that arrives before registration makes the
+ * flow complete with [StopBeforeStartSignal], like the pendingStops path.
+ * Tests use it to time a stop against the registration.
  */
-private class SessionFakeAudioInput : StopAwareAudioInput {
+private class SessionFakeAudioInput : AudioInput {
     private val sessionRegistered = CompletableDeferred<Unit>()
     private var stopped = false
     private var pendingStop = false
-
-    override val stoppedBeforeStart: Boolean get() = pendingStop
 
     /** Registers the session, letting a suspended [start] proceed. */
     fun registerSession() {
@@ -444,8 +467,9 @@ private class SessionFakeAudioInput : StopAwareAudioInput {
 
     override fun start(): Flow<ByteArray> = flow {
         sessionRegistered.await()
-        // A stop that arrived before registration completes silently.
-        if (pendingStop) return@flow
+        // A stop that arrived before registration signals it, like
+        // AndroidAudioInput consuming a pending stop.
+        if (pendingStop) throw StopBeforeStartSignal()
         while (!stopped) {
             emit(ByteArray(3200))
             delay(100)
@@ -455,9 +479,25 @@ private class SessionFakeAudioInput : StopAwareAudioInput {
     override fun stop() {
         if (sessionRegistered.isCompleted) {
             stopped = true
-            pendingStop = false
         } else {
             pendingStop = true
         }
+    }
+}
+
+/**
+ * Fake microphone whose flow completes as soon as [stop] lands, without
+ * emitting any chunk. Used to pin the ordering of the external-stop flag
+ * against the completion check (PR #68 review follow-up).
+ */
+private class ImmediateStopFakeAudioInput : AudioInput {
+    private val stopped = CompletableDeferred<Unit>()
+
+    override fun start(): Flow<ByteArray> = flow {
+        stopped.await()
+    }
+
+    override fun stop() {
+        stopped.complete(Unit)
     }
 }

@@ -21,21 +21,17 @@ import kotlinx.coroutines.isActive
 /**
  * Microphone input: 16 kHz, 16-bit, mono PCM chunks (spec 01). [start] emits
  * chunks until [stop] is called; completing the flow marks the end of speech.
- * The blocking AudioRecord loop runs on the IO dispatcher. As a
- * [StopAwareAudioInput] it also reports whether a [stop] arrived before the
- * session was registered, so [VadAudioInput] can tell a stop before recording
- * from a release during capture (issue #67, PR #68 review).
+ * The blocking AudioRecord loop runs on the IO dispatcher. A [stop] that
+ * arrived before the session was registered makes [start]'s flow complete
+ * with [StopBeforeStartSignal] instead of recording, so [VadAudioInput] can
+ * tell a stop before recording from a release during capture (issue #67,
+ * PR #68 review); consumers other than [VadAudioInput] must handle it.
  */
-class AndroidAudioInput(private val context: Context) : StopAwareAudioInput {
+class AndroidAudioInput(private val context: Context) : AudioInput {
 
     private val lock = Any()
     private var session: Session? = null
     private var pendingStops = 0
-
-    @Volatile
-    private var lastStopBeforeStart = false
-
-    override val stoppedBeforeStart: Boolean get() = lastStopBeforeStart
 
     private class Session {
         // Written by stop() on the main thread, read by recordLoop() on the IO
@@ -45,9 +41,10 @@ class AndroidAudioInput(private val context: Context) : StopAwareAudioInput {
 
     override fun start(): Flow<ByteArray> = channelFlow {
         requirePermission()
-        // The button was released before recording could start: complete
-        // immediately so the run still sends its end-of-speech byte.
-        val s = beginSession() ?: return@channelFlow
+        // The button was released before recording could start: signal it
+        // with StopBeforeStartSignal so the wrapper completes silently
+        // instead of surfacing NoSpeechDetected (issue #67, PR #68 review).
+        val s = beginSession() ?: throw StopBeforeStartSignal()
         val recorder = openRecorder()
         try {
             recorder.startRecording()
@@ -123,11 +120,10 @@ class AndroidAudioInput(private val context: Context) : StopAwareAudioInput {
             val s = session
             if (s != null) {
                 s.stopped = true
-                lastStopBeforeStart = false
             } else {
-                // No recording yet; the next start() ends speech immediately.
+                // No recording yet; the next start() signals it with
+                // StopBeforeStartSignal instead of recording.
                 pendingStops++
-                lastStopBeforeStart = true
             }
         }
     }
