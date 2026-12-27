@@ -360,7 +360,8 @@ class VadAudioInputTest {
             override fun stop() {
                 stopped.complete(Unit) // the collector can now run the check
                 stopEntered.countDown()
-                releaseStop.await(5, TimeUnit.SECONDS) // stop() stays blocked
+                // stop() stays blocked until the test releases it.
+                check(releaseStop.await(5, TimeUnit.SECONDS)) { "stop() was not released in time" }
             }
         }
         val detector = FakeVadDetector(List(10) { 0.1f })
