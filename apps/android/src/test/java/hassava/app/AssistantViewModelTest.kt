@@ -3,6 +3,7 @@
 package hassava.app
 
 import hassava.core.AssistStatus
+import hassava.core.AudioInput
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -339,7 +340,12 @@ class AssistantViewModelTest {
     }
 
     @Test
-    fun invocationStartsListeningImmediately() = runSheetTest { factory, sheet, main, _ ->
+    fun invocationStartsListeningImmediately() = runSheetTest(
+        // A realistic mic whose flow stays open: tap mode must still be
+        // active once the run listens (issue #67 — an instantly completing
+        // flow would end tap mode at once).
+        audioInputFactory = { HangingAudioInput() },
+    ) { factory, sheet, main, _ ->
         val transport = connect(main, factory)
 
         // The system assistant gesture invokes the sheet (issue #35): a
@@ -497,6 +503,7 @@ class AssistantViewModelTest {
     /** Runs [block] with both screens on one shared connection (issue #33). */
     private fun runSheetTest(
         micPermission: () -> Boolean = { true },
+        audioInputFactory: () -> AudioInput = { FakeAudioInput() },
         block: suspend TestScope.(factory: FakeTransportFactory, sheet: AssistantViewModel, main: AppViewModel, connection: HaConnection) -> Unit,
     ) = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
@@ -519,13 +526,13 @@ class AssistantViewModelTest {
             val main = AppViewModel(
                 store = store,
                 connection = connection,
-                audioInputFactory = { FakeAudioInput() },
+                audioInputFactory = audioInputFactory,
                 audioOutputFactory = { FakeAudioOutput() },
             )
             val sheet = AssistantViewModel(
                 store = store,
                 connection = connection,
-                audioInputFactory = { FakeAudioInput() },
+                audioInputFactory = audioInputFactory,
                 audioOutputFactory = { FakeAudioOutput() },
                 micPermissionGranted = micPermission,
             )

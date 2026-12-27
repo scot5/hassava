@@ -6,7 +6,6 @@ import hassava.core.AssistStatus
 import hassava.core.AudioInput
 import hassava.core.HaError
 import hassava.core.HaException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -117,6 +116,9 @@ class AppViewModelTest {
 
     /** Tracks whether the test VAD detector was closed (issue #38 review). */
     private var testDetectorClosed = false
+
+    /** The input of the run under test, when the factory captures it. */
+    private var testInput: HangingAudioInput? = null
 
     @Test
     fun cancelWaitingVoiceRunClosesDetector() = runVmTest(
@@ -296,7 +298,9 @@ class AppViewModelTest {
     }
 
     @Test
-    fun tapModeActiveAfterStartTalkingClearedByStopTalking() = runVmTest { factory, vm ->
+    fun tapModeActiveAfterStartTalkingClearedByStopTalking() = runVmTest(
+        audioInputFactory = { HangingAudioInput() },
+    ) { factory, vm ->
         connect(vm, factory)
 
         // Finger down starts a run; tap mode is active until stopTalking.
@@ -311,7 +315,9 @@ class AppViewModelTest {
     }
 
     @Test
-    fun tapModeActiveClearedByCancel() = runVmTest { factory, vm ->
+    fun tapModeActiveClearedByCancel() = runVmTest(
+        audioInputFactory = { HangingAudioInput() },
+    ) { factory, vm ->
         connect(vm, factory)
 
         assertTrue(vm.startTalking())
@@ -326,7 +332,9 @@ class AppViewModelTest {
     }
 
     @Test
-    fun tapModeActiveClearedWhenRunCompletes() = runVmTest { factory, vm ->
+    fun tapModeActiveClearedWhenRunCompletes() = runVmTest(
+        audioInputFactory = { HangingAudioInput() },
+    ) { factory, vm ->
         val transport = connect(vm, factory)
 
         // Tap mode: startTalking without stopTalking (finger released early).
@@ -359,6 +367,47 @@ class AppViewModelTest {
 
         assertEquals(AssistStatus.IDLE, vm.uiState.value.status)
         assertFalse(vm.uiState.value.tapModeActive, "tap mode cleared when run completes")
+    }
+
+    @Test
+    fun tapModeEndsWhenAudioFlowCompletesWhileRunWaits() = runVmTest(
+        audioInputFactory = { HangingAudioInput().also { testInput = it } },
+    ) { factory, vm ->
+        // Issue #67: offline, the VAD endpoint closes the audio flow while
+        // the run still waits for the connection. Tap mode must end there —
+        // the button reverts to its default label like after a push-to-talk
+        // release — while the run stays pending with cancel on the bubble.
+        connect(vm, factory)
+        dropConnection(vm, factory)
+
+        assertTrue(vm.startTalking())
+        runCurrent()
+        assertTrue(vm.uiState.value.tapModeActive)
+        assertTrue(vm.uiState.value.waitingForConnection)
+
+        // The VAD endpoints: the audio flow completes (the wrapper stops the
+        // delegate), while the run keeps waiting for the connection.
+        testInput!!.stop()
+        runCurrent()
+
+        assertFalse(vm.uiState.value.tapModeActive, "tap mode ends when the audio flow completes")
+        assertTrue(vm.uiState.value.waitingForConnection, "run still waits for the connection")
+        assertEquals(
+            "Hold to talk",
+            statusText(
+                vm.uiState.value.status,
+                "Hold to talk",
+                vm.uiState.value.tapModeActive,
+                vm.uiState.value.waitingForConnection,
+            ),
+            "button reverts to its default label",
+        )
+
+        // Clean up: cancel the pending run and recover so the reconnect
+        // loop idles and the test scheduler can finish.
+        vm.cancel()
+        recoverConnection(factory)
+        runCurrent()
     }
 
     @Test
@@ -552,22 +601,5 @@ private class FakeNoSpeechAudioInput : AudioInput {
 
     override fun stop() {
         // No-op: nothing is recording.
-    }
-}
-
-/**
- * Microphone fake whose flow stays open until [stop], like a real recorder
- * (issue #67): capture begins at run start, so a run waiting for the
- * connection holds its input open until it is cancelled or stopped.
- */
-private class HangingAudioInput : AudioInput {
-    private val done = CompletableDeferred<Unit>()
-
-    override fun start(): Flow<ByteArray> = flow {
-        done.await()
-    }
-
-    override fun stop() {
-        done.complete(Unit)
     }
 }

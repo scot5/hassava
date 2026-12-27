@@ -9,10 +9,12 @@ import hassava.core.AssistStatus
  *
  * When [tapModeActive] is true and the status is LISTENING, the label
  * becomes "Listening… (tap to cancel)" so the user knows a second tap
- * cancels the run (issue #38). When a tap-mode run instead waits for the
- * connection to recover, the status never reaches LISTENING (the run has
- * not registered yet), so the label becomes "Waiting… (tap to cancel)"
- * (issue #67): the second tap cancels the waiting run all the same.
+ * cancels the run (issue #38). [tapModeActive] lasts exactly as long as the
+ * run's audio flow is open (issue #67); when a tap-mode run instead waits
+ * for the connection to recover with its flow still open, the status never
+ * reaches LISTENING (the run has not registered yet), so the label becomes
+ * "Waiting… (tap to cancel)" — the second tap cancels the waiting run all
+ * the same.
  *
  * Pure Kotlin, unit-testable on the JVM.
  */

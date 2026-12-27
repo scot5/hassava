@@ -9,9 +9,11 @@ import hassava.core.PipelineEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.launch
 
 /**
@@ -232,9 +234,22 @@ class RunHost(
         // (issue #38). stopTalking (push-to-talk release) or the collector
         // ending clears it.
         _tapModeActive.value = true
+        // Tap mode ends when the AUDIO flow completes — the VAD endpointed,
+        // the no-speech timeout fired, or the input was stopped — not only
+        // when the whole run ends (issue #67). Offline, a run whose speech
+        // was captured stays pending for the connection, and the button must
+        // revert to its default state like after a push-to-talk release,
+        // with cancel living on the bubble. The identity guard keeps a
+        // retiring run's late completion from clearing a newer run's mode.
+        val observed = object : AudioInput by input {
+            override fun start(): Flow<ByteArray> =
+                input.start().onCompletion {
+                    if (currentInput === input) _tapModeActive.value = false
+                }
+        }
         voiceRunJob = scope.launch {
             try {
-                c.runVoice(input, audioOutputFactory(), chatThread.conversationId, owner = runOwner)
+                c.runVoice(observed, audioOutputFactory(), chatThread.conversationId, owner = runOwner)
                     .collect { event ->
                         if (generation == threadGeneration) handleRunEvent(event, bubbleId, typed = false)
                     }

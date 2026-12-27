@@ -6,9 +6,11 @@ import hassava.core.HaFrame
 import hassava.core.HaTransport
 import hassava.core.HaTransportFactory
 import hassava.core.SecureStore
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.receiveAsFlow
 
 /** In-memory SecureStore for ViewModel unit tests. */
@@ -66,6 +68,27 @@ class FakeAudioInput : AudioInput {
 
     override fun stop() {
         stopped = true
+    }
+}
+
+/**
+ * Microphone fake whose flow stays open until [stop], like a real recorder
+ * (issue #67): capture begins at run start, so a run holds its input open
+ * until the VAD endpoints, the input is stopped, or the run is cancelled.
+ * Tests that assert tap-mode state need this instead of [FakeAudioInput],
+ * whose flow completes instantly.
+ */
+class HangingAudioInput : AudioInput {
+    private val done = CompletableDeferred<Unit>()
+    var stopped = false
+
+    override fun start(): Flow<ByteArray> = flow {
+        done.await()
+    }
+
+    override fun stop() {
+        stopped = true
+        done.complete(Unit)
     }
 }
 
