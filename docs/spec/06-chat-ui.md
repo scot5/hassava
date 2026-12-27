@@ -239,10 +239,14 @@ app, pulled ahead of milestone 5). Area: `watch`.
   belongs to issue #49) the second tap is the end-of-speech signal. When
   the assistant invocation starts listening, the first tap is already done
   — the user speaks and taps to stop. A tap while a reply plays interrupts
-  it (spec 01).
+  it (spec 01). **Limitation until #49:** without VAD there is no local
+  no-speech detection — if the user taps to start, says nothing and taps
+  to stop, silence is sent to HA (the phone's VadAudioInput, issue #37,
+  surfaces NoSpeechDetected locally in this case). Issue #49 adds the
+  Silero VAD to the watch.
 - **Same screen, same ViewModel.** There is no separate assistant session or
   ViewModel on the watch — the ASSIST intent opens the same `MainActivity`
-  and `WearViewModel` as a normal app launch. The hold-to-talk button,
+  and `WearViewModel` as a normal app launch. The tap-to-toggle button,
   status, transcript, reply text and Cancel are the same UI.
 - **Hiding counts as closing.** `onScreenStop()` cancels a pending
   auto-listen, so a hidden app never starts a run when the connection
