@@ -231,6 +231,31 @@ class VadAudioInputTest {
     }
 
     @Test
+    fun stopBeforeStartThenStartCompletesWithoutNoSpeechDetected() = runTest {
+        // Issue #67: a voice run started while the connection is down waits
+        // in the core's awaitConnected(). The user releases the hold button,
+        // calling stop() before start(). When the connection recovers, the
+        // core calls start(): the flow must complete silently (like the
+        // pre-VAD AndroidAudioInput's pendingStops mechanism), not throw
+        // NoSpeechDetected.
+        val detector = FakeVadDetector(List(10) { 0.1f })
+        val delegate = FakeChunkedAudioInput()
+        val input = VadAudioInput(delegate, detector)
+
+        // User releases the button while the run waits for the connection.
+        input.stop()
+
+        // Connection recovers; the core calls start(). The delegate was
+        // already stopped, so its flow completes immediately. The wrapper
+        // must not surface NoSpeechDetected.
+        val received = mutableListOf<ByteArray>()
+        input.start().collect { received.add(it) }
+
+        assertTrue(received.isEmpty(), "no audio is sent when stop precedes start")
+        assertTrue(detector.closed, "detector is closed")
+    }
+
+    @Test
     fun noSpeechTimeoutDoesNotFireInPushToTalkMode() = runTest {
         // Issue #38 review: in push-to-talk mode (autoEndpointEnabled =
         // false), the 5 s no-speech timeout must not end the run. The user

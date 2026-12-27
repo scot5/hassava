@@ -43,11 +43,14 @@ class VadAudioInput(
 ) : AudioInput {
 
     /**
-     * Set by [stop] when called externally (push-to-talk release, issue
-     * #38). After the delegate's flow completes, an external stop with no
-     * speech detected surfaces [HaError.NoSpeechDetected] locally instead
-     * of sending silence to HA. @Volatile because [stop] runs on the
-     * caller's thread while the flow collects on another.
+     * Set by [stop] when called externally while the flow is running
+     * (push-to-talk release, issue #38). After the delegate's flow
+     * completes, an external stop with no speech detected surfaces
+     * [HaError.NoSpeechDetected] locally instead of sending silence to HA.
+     * Not set when [stop] is called before [start] (issue #67): that case
+     * is handled by the delegate's own stop-before-start mechanism.
+     * @Volatile because [stop] runs on the caller's thread while the flow
+     * collects on another.
      */
     @Volatile
     private var externalStopRequested = false
@@ -128,7 +131,16 @@ class VadAudioInput(
     }
 
     override fun stop() {
-        externalStopRequested = true
+        // Only flag an external stop when the flow is actually running. A
+        // stop before start() — the run waited for the connection and the
+        // user released the button (issue #67) — is handled by the
+        // delegate's own stop-before-start mechanism (AndroidAudioInput's
+        // pendingStops), which completes the next start() silently. Flagging
+        // it here would surface a spurious NoSpeechDetected when the
+        // connection recovers and the core finally calls start().
+        if (flowStarted) {
+            externalStopRequested = true
+        }
         delegate.stop()
         // The core calls [stop] in runVoice's finally even when cancellation
         // arrived before stt-start, so [start] never ran and its finally
