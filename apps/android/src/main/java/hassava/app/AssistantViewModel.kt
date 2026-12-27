@@ -155,9 +155,9 @@ class AssistantViewModel(
      * still connecting (status DISCONNECTED), so the run starts once the
      * connection leaves DISCONNECTED: authenticated (IDLE) or failed
      * (ERROR, where the run waits for the connection like a button press
-     * does, issue #30). One attempt only: while another screen's run is
-     * active (spec 01: one run at a time) admission refuses and the user
-     * talks via the button.
+     * does, issue #30). One attempt only: while any run is active or a reply
+     * plays (spec 01: one run at a time) admission refuses and the user talks
+     * via the button; an explicit press still interrupts a playing reply.
      */
     fun onInvocation() {
         onShown()
@@ -166,7 +166,9 @@ class AssistantViewModel(
             if (!hasValidProfile()) return@launch
             if (!micPermissionGranted()) return@launch
             connection.state.first { it.status != AssistStatus.DISCONNECTED }
-            runHost.startTalking()
+            // No interrupt: an invocation never cuts off another screen's
+            // reply (spec 06, CodeRabbit review of PR #44).
+            runHost.startTalking(allowInterrupt = false)
         }
     }
 

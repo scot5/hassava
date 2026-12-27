@@ -96,15 +96,19 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context) {
         super.onShow(args, source)
         owner.handleLifecycleEvent(Lifecycle.Event.ON_START)
         owner.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        // Microphone access while the sheet floats over another app
+        // (spec 06 § Assistant sheet): a while-in-use grant is rejected
+        // there, so the session service promotes itself to a microphone
+        // foreground service for as long as the sheet is visible. Requested
+        // before the invocation starts the run, so the capability exists
+        // before recording begins (CodeRabbit review of PR #44); a refusal
+        // is still only logged — the sheet keeps working with the
+        // while-in-use limits (deliberate, spec 06).
+        setMicForeground(true)
         // Re-showing after a hide holds the connection again (spec 06:
         // hiding counts as closing) and starts listening right away
         // (issue #35: the gesture invocation begins a voice run).
         viewModel?.onInvocation()
-        // Microphone access while the sheet floats over another app
-        // (spec 06 § Assistant sheet): a while-in-use grant is rejected
-        // there, so the session service promotes itself to a microphone
-        // foreground service for as long as the sheet is visible.
-        setMicForeground(true)
     }
 
     override fun onHide() {

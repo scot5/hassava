@@ -31,7 +31,8 @@ import kotlin.test.assertTrue
  * #36), and hiding the sheet counts as closing (owner decision 2026-12-25).
  * Issue #35: the system gesture invocation starts listening immediately,
  * waits for a cold connection, and stays silent without a profile, without
- * the microphone permission, during another screen's run, or once hidden.
+ * the microphone permission, during another screen's run or reply, or once
+ * hidden.
  */
 class AssistantViewModelTest {
 
@@ -444,6 +445,51 @@ class AssistantViewModelTest {
         runCurrent()
         assertEquals(1, transport.sentTexts().count { it.contains("assist_pipeline/run") })
         assertTrue(sheet.uiState.value.thread.isEmpty())
+        main.cancel()
+        runCurrent()
+    }
+
+    @Test
+    fun invocationDuringAnotherScreensReplyDoesNotListen() = runSheetTest { factory, sheet, main, _ ->
+        val transport = connect(main, factory)
+
+        // The main app's run reached the spoken reply (SPEAKING).
+        assertTrue(main.startTalking())
+        runCurrent()
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id = runCommandId(transport)
+        transport.serverSends("""{"id":$id,"type":"result","success":true,"result":null}""")
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-main"},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-start","data":{"engine":"stt.x"},"timestamp":"t"}}""",
+        )
+        runCurrent()
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-end","data":{"stt_output":{"text":"What time is it"}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"intent-end","data":{"intent_output":{"response":{"speech":{"plain":{"speech":"It is noon"}}},"conversation_id":"conv-main","continue_conversation":false}},"timestamp":"t"}}""",
+        )
+        transport.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"tts-end","data":{"tts_output":{"url":"/api/tts_proxy/reply.mp3","mime_type":"audio/mpeg"}},"timestamp":"t"}}""",
+        )
+        awaitUntil { main.uiState.value.status == AssistStatus.SPEAKING }
+
+        // The invocation must not cut off the main screen's reply: admission
+        // refuses at SPEAKING for auto-listen, so no second run goes out and
+        // the reply keeps playing (issue #35, CodeRabbit review of PR #44).
+        sheet.onInvocation()
+        runCurrent()
+        assertEquals(1, transport.sentTexts().count { it.contains("assist_pipeline/run") })
+        assertTrue(sheet.uiState.value.thread.isEmpty())
+        assertEquals(AssistStatus.SPEAKING, main.uiState.value.status)
+
+        // The button keeps the interrupt (spec 01): an explicit press still
+        // stops the reply and starts a new run.
+        assertTrue(main.startTalking())
+        runCurrent()
         main.cancel()
         runCurrent()
     }

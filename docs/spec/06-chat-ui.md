@@ -178,9 +178,10 @@ improvements come first (SPEC.md). Area: `app`.
   shows its warning and the button keeps its permission hint. On a cold
   start the run starts once the shared connection leaves DISCONNECTED
   (authenticated, or failed — where it waits for the connection like a
-  button press does, issue #30); while another screen's run is active,
-  admission refuses and the user talks via the button (spec 01: one run at
-  a time). Hiding the sheet cancels a pending auto-listen, so a hidden
+  button press does, issue #30); while any run is active or a reply plays,
+  auto-listen refuses and the user talks via the button (spec 01: one run at
+  a time) — an explicit button press still interrupts a playing reply
+  (CodeRabbit review of PR #44). Hiding the sheet cancels a pending auto-listen, so a hidden
   session never starts a run when the connection recovers. What happens
   after a reply — listen again automatically for follow-up questions or
   fall back to the button — is still open (owner decision pending, split

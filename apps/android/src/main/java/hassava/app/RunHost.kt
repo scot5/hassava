@@ -157,9 +157,14 @@ class RunHost(
      * status check alone is not enough: on recovery the core publishes Idle
      * before the waiting run registers and publishes an active status, so
      * the slot must be checked even then.
+     * [allowInterrupt] is false for the sheet's auto-listen on invocation
+     * (issue #35): admission then also refuses while a reply plays
+     * (SPEAKING), so an invocation never retires another screen's run
+     * mid-reply (spec 06) — the user talks via the button, which keeps the
+     * interrupt.
      * Returns the client and current status when admitted, null when refused.
      */
-    private fun admitRun(): Pair<HaClient, AssistStatus>? {
+    private fun admitRun(allowInterrupt: Boolean = true): Pair<HaClient, AssistStatus>? {
         val c = connection.currentClient() ?: return null
         val status = connection.state.value.status
         when (status) {
@@ -167,6 +172,7 @@ class RunHost(
             AssistStatus.LISTENING,
             AssistStatus.PROCESSING,
             -> return null
+            AssistStatus.SPEAKING -> if (!allowInterrupt) return null
             else -> Unit
         }
         if (currentInput != null && status != AssistStatus.SPEAKING) return null
@@ -181,10 +187,12 @@ class RunHost(
      * the end-of-speech byte; the run then continues to the spoken reply.
      * Pressing while a reply plays interrupts it (spec 01); pressing while
      * disconnected or while another run is active is refused, so runs cannot
-     * accumulate while the connection waits.
+     * accumulate while the connection waits. [allowInterrupt] is false for
+     * the sheet's auto-listen (issue #35), which then also refuses while a
+     * reply plays.
      */
-    fun startTalking(): Boolean {
-        val (c, status) = admitRun() ?: return false
+    fun startTalking(allowInterrupt: Boolean = true): Boolean {
+        val (c, status) = admitRun(allowInterrupt) ?: return false
         val token = Any()
         // A run accepted while the connection is down takes the shared
         // waiting slot before anything else changes, so the other screen is
