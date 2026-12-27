@@ -34,6 +34,7 @@ Run the checks of every module you touched before you call a task done.
 | `core/` | repo root | `./gradlew :core:build :core:jvmTest` (no lint configured yet) |
 | `cli/` | repo root | `./gradlew :cli:build` (no lint configured yet) |
 | `apps/android/` | repo root | `./gradlew :apps:android:assembleDebug :apps:android:lintDebug` |
+| `apps/wear/` | repo root | `./gradlew :apps:wear:assembleDebug :apps:wear:lintDebug :apps:wear:testDebugUnitTest` |
 | `ha-integration/` | `ha-integration/` | `python -m pytest` (first run: `python -m pip install -r requirements_test.txt`) |
 
 When you add a module, add its build, lint and test commands to this table in the same change.
@@ -51,7 +52,7 @@ To put the Android app on a device for testing, use the deploy script from the r
 
 The script builds the debug APK of `apps/android/` and installs it over the existing app. It does not launch the app or run lint and tests. Run it without a target to list the known ones.
 
-Targets are `name` and `serial` entries in `deploy-devices.yaml`, which is gitignored: never commit it or copy a serial into an issue, PR or commit. If the file is missing, the script creates it with commented examples and stops. If no device is set up or a target is missing, ask the user which device to add.
+Targets are `name` and `serial` entries in `deploy-devices.yaml`, which is gitignored: never commit it or copy a serial into an issue, PR or commit. An entry may add `app: wear` to deploy the watch app (`apps/wear/`) by default instead of the phone app; `./deploy.sh <target>:wear` and `./deploy.sh <target>:android` override the default for one run. If the file is missing, the script creates it with commented examples and stops. If no device is set up or a target is missing, ask the user which device to add.
 
 ## Architecture rules
 

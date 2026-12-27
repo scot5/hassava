@@ -177,6 +177,31 @@ class AppViewModel(
     /** Cancel (spec 01, issue #30); the run mechanics live in [RunHost]. */
     fun cancel() = runHost.cancel()
 
+    /**
+     * Sends the committed HA profile to the paired watch over the data layer
+     * (issue #46). Reads both values from the secure store, never from the
+     * editable settings fields, so unsaved drafts cannot mix a new URL with
+     * an old token. Returns a result message for the UI.
+     */
+    fun sendToWatch(context: Context, onResult: (String) -> Unit) {
+        viewModelScope.launch {
+            val result = try {
+                val url = store.get(ProfileKeys.URL)
+                val token = store.get(ProfileKeys.TOKEN)
+                if (url.isNullOrBlank() || token.isNullOrBlank()) {
+                    "Save the settings first."
+                } else {
+                    val sender = WearConfigSender(context)
+                    sender.sendConfig(url, token)
+                    "Sent to watch."
+                }
+            } catch (e: Exception) {
+                "Send failed: ${e.message}"
+            }
+            onResult(result)
+        }
+    }
+
     override fun onCleared() {
         // Retract only this screen's own run, then close this screen's hold
         // on the shared connection; the last screen to close stops it

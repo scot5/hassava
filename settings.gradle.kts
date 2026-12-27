@@ -15,3 +15,4 @@ rootProject.name = "hassava"
 include(":core")
 include(":cli")
 include(":apps:android")
+include(":apps:wear")

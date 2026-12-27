@@ -87,6 +87,24 @@ private fun SettingsScreen(state: UiState, viewModel: AppViewModel) {
             ) {
                 Text("Save and connect")
             }
+            // Send the stored profile to the paired watch over the data layer
+            // (issue #46). Reads from the committed profile in the secure
+            // store, never from the editable fields (CodeRabbit review).
+            var sendToWatchResult by rememberSaveable { mutableStateOf<String?>(null) }
+            val context = LocalContext.current
+            Button(
+                onClick = {
+                    viewModel.sendToWatch(context) { result ->
+                        sendToWatchResult = result
+                    }
+                },
+                enabled = state.url.isNotBlank() && state.token.isNotBlank(),
+            ) {
+                Text("Send to watch")
+            }
+            sendToWatchResult?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall)
+            }
         }
     }
 }

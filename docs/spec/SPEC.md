@@ -105,7 +105,7 @@ docs/spec/        these specs
 
 ## Milestones
 
-Finish each one before starting the next.
+Finish each one before starting the next, unless an owner decision records an exception (for example milestone 6 pulled ahead of milestone 5 on 2026-12-27, issue #46).
 
 0. **Watch feasibility.** Throwaway probe app on the real watch, see `00-watch-feasibility.md`. The overnight and battery tests can run alongside milestone 1.
 1. **Text loop.** The core connects to HA, sends typed text and prints the reply. Command-line test client.
@@ -113,7 +113,7 @@ Finish each one before starting the next.
 3. **Integration.** The Android app appears as an HA device, and a volume command from HA works.
 4. **PC client.** Sleep, shutdown and restart on Windows and Linux (GNOME and KDE), delayed power actions with a cancellable countdown, custom local scripts called by name, and push-to-talk on the PC itself — triggered by voice from the phone or the PC. See `02-device-control.md` § PC notes. The one-off automations of `05-one-off-automations.md` are designed but deliberately not part of this milestone. The milestone itself is deferred to a later date (owner decision 2026-12-25); Android improvements come first.
 5. **First cards.** Scrollable weather forecast on phone and PC, then the light slider and the shutdown card.
-6. **Watch app.** Push-to-talk first, then raise to talk if phase 0 showed it is feasible.
+6. **Watch app.** Push-to-talk first, then raise to talk if phase 0 showed it is feasible. **Pulled ahead of milestone 5** (owner decision 2026-12-27, issue #46): the watch app is built before the cards milestone.
 7. **ESP microphone and Nest Hub.** See `04-satellite-display.md`. Its tests T1 to T6 need no code of ours, so run them before milestone 5 fixes the card layouts.
 
 ## Not in scope
