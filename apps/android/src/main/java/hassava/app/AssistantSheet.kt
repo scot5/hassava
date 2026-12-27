@@ -198,7 +198,12 @@ internal fun AssistantSheet(
                     }
                 }
                 HoldToTalkButton(
-                    label = statusText(state.status, "Hold to talk", state.tapModeActive),
+                    label = statusText(
+                        state.status,
+                        "Hold to talk",
+                        state.tapModeActive,
+                        state.waitingForConnection,
+                    ),
                     onPress = {
                         if (ContextCompat.checkSelfPermission(
                                 context,

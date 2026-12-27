@@ -5,12 +5,20 @@ package hassava.app
 import hassava.core.AudioInput
 import hassava.core.HaError
 import hassava.core.HaException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -231,6 +239,154 @@ class VadAudioInputTest {
     }
 
     @Test
+    fun stopBeforeStartThenStartCompletesWithoutNoSpeechDetected() = runTest {
+        // Issue #67: a voice run started while the connection is down waits
+        // in the core's awaitConnected(). The user releases the hold button,
+        // calling stop() before start(). When the connection recovers, the
+        // core calls start(): the flow must complete silently (like the
+        // pre-VAD AndroidAudioInput's pendingStops mechanism), not throw
+        // NoSpeechDetected.
+        val detector = FakeVadDetector(List(10) { 0.1f })
+        val delegate = FakeChunkedAudioInput()
+        val input = VadAudioInput(delegate, detector)
+
+        // User releases the button while the run waits for the connection.
+        input.stop()
+
+        // Connection recovers; the core calls start(). The delegate was
+        // already stopped, so its flow completes immediately. The wrapper
+        // must not surface NoSpeechDetected.
+        val received = mutableListOf<ByteArray>()
+        input.start().collect { received.add(it) }
+
+        assertTrue(received.isEmpty(), "no audio is sent when stop precedes start")
+        assertTrue(detector.closed, "detector is closed")
+    }
+
+    @Test
+    fun stopInTheGapBeforeSessionRegistrationCompletesSilently() = runTest {
+        // PR #68 review: the wrapper's flow has started (flowStarted = true)
+        // but the delegate has not registered its recorder session yet (the
+        // IO dispatcher hop in AndroidAudioInput). A stop in that gap is a
+        // stop before recording (issue #67), not a release during capture:
+        // the flow must complete silently, not throw NoSpeechDetected.
+        val detector = FakeVadDetector(List(10) { 0.1f })
+        val delegate = SessionFakeAudioInput()
+        val input = VadAudioInput(delegate, detector)
+
+        val received = mutableListOf<ByteArray>()
+        val collectJob = async { input.start().collect { received.add(it) } }
+        runCurrent() // the wrapper's flow starts; the delegate suspends pre-registration
+        input.stop() // the finger is released in the gap
+        delegate.registerSession()
+        collectJob.await() // completes normally: no HaException
+
+        assertTrue(received.isEmpty(), "no audio is sent")
+        assertTrue(detector.closed, "detector is closed")
+    }
+
+    @Test
+    fun stopAfterRegistrationBeforeFirstChunkSurfacesNoSpeechDetected() = runTest {
+        // Issue #38 preservation case (PR #68 review): the session was
+        // registered and stopped before its first read, which also yields
+        // zero chunks. Chunk count cannot separate this from a stop before
+        // registration, so the delegate's report decides: a stop that
+        // reached a registered session is a release during capture and must
+        // still surface NoSpeechDetected when no speech was detected.
+        val detector = FakeVadDetector(List(10) { 0.1f })
+        val delegate = SessionFakeAudioInput()
+        val input = VadAudioInput(delegate, detector)
+
+        val error = async {
+            assertFailsWith<HaException> {
+                input.start().collect { }
+            }
+        }
+        runCurrent() // the wrapper's flow starts; the delegate suspends pre-registration
+        delegate.registerSession() // the session is registered
+        input.stop() // released before the producer read a single chunk
+        runCurrent()
+
+        val exception = error.await()
+        assertEquals(HaError.NoSpeechDetected, exception.error)
+        assertTrue(detector.closed, "detector is closed on error")
+    }
+
+    @Test
+    fun externalStopFlagIsSetBeforeTheDelegateCanComplete() = runTest {
+        // PR #68 review follow-up: the external-stop flag must be written
+        // before delegate.stop(), so any completion the stop causes observes
+        // it on the flow thread. The fake completes its flow the moment stop()
+        // lands, with no chunk read; the check must still see the stop and
+        // surface NoSpeechDetected (issue #38).
+        val detector = FakeVadDetector(List(10) { 0.1f })
+        val delegate = ImmediateStopFakeAudioInput()
+        val input = VadAudioInput(delegate, detector)
+
+        val error = async {
+            assertFailsWith<HaException> {
+                input.start().collect { }
+            }
+        }
+        runCurrent() // the wrapper's flow starts; the delegate suspends
+        input.stop() // the flag is written before the delegate completes
+        runCurrent()
+
+        val exception = error.await()
+        assertEquals(HaError.NoSpeechDetected, exception.error)
+        assertTrue(detector.closed, "detector is closed on error")
+    }
+
+    @Test
+    fun completionCheckObservesStopWhileDelegateStopIsBlocked() = runBlocking {
+        // PR #68 review follow-up: force the interleaving single-threaded
+        // tests cannot express — the collector runs the completion check
+        // while delegate.stop() is still blocked. The external-stop flag is
+        // written before delegating, so the check must observe it and surface
+        // NoSpeechDetected (issue #38). With the flag written after
+        // delegate.stop() returns, the check would miss it and complete
+        // silently. Latches force the ordering; timeouts only guard hangs.
+        val flowStarted = CountDownLatch(1)
+        val stopEntered = CountDownLatch(1)
+        val releaseStop = CountDownLatch(1)
+        val delegate = object : AudioInput {
+            private val stopped = CompletableDeferred<Unit>()
+
+            override fun start(): Flow<ByteArray> = flow {
+                flowStarted.countDown()
+                stopped.await()
+            }
+
+            override fun stop() {
+                stopped.complete(Unit) // the collector can now run the check
+                stopEntered.countDown()
+                // stop() stays blocked until the test releases it.
+                check(releaseStop.await(5, TimeUnit.SECONDS)) { "stop() was not released in time" }
+            }
+        }
+        val detector = FakeVadDetector(List(10) { 0.1f })
+        val input = VadAudioInput(delegate, detector)
+        val outcome = CompletableDeferred<Throwable?>()
+        val collector = launch(Dispatchers.Default) {
+            outcome.complete(runCatching { input.start().collect { } }.exceptionOrNull())
+        }
+        check(flowStarted.await(5, TimeUnit.SECONDS)) { "delegate flow did not start" }
+        val stopper = launch(Dispatchers.Default) { input.stop() }
+        check(stopEntered.await(5, TimeUnit.SECONDS)) { "stop() did not reach the delegate" }
+        // The collector runs the completion check now, while stop() is still
+        // blocked inside the delegate.
+        val thrown = withTimeout(5_000) { outcome.await() }
+        releaseStop.countDown()
+        stopper.join()
+        collector.join()
+        assertTrue(
+            thrown is HaException && thrown.error == HaError.NoSpeechDetected,
+            "expected NoSpeechDetected while stop() is blocked, got $thrown",
+        )
+        assertTrue(detector.closed, "detector is closed on error")
+    }
+
+    @Test
     fun noSpeechTimeoutDoesNotFireInPushToTalkMode() = runTest {
         // Issue #38 review: in push-to-talk mode (autoEndpointEnabled =
         // false), the 5 s no-speech timeout must not end the run. The user
@@ -344,5 +500,59 @@ private class BufferedFakeChunkedAudioInput(private val totalChunks: Int) : Audi
 
     override fun stop() {
         stopped = true
+    }
+}
+
+/**
+ * Fake microphone that mimics [AndroidAudioInput]'s session registration
+ * (PR #68 review): [start] suspends before the session exists — the IO
+ * dispatcher hop — and a [stop] that arrives before registration makes the
+ * flow complete with [StopBeforeStartSignal], like the pendingStops path.
+ * Tests use it to time a stop against the registration.
+ */
+private class SessionFakeAudioInput : AudioInput {
+    private val sessionRegistered = CompletableDeferred<Unit>()
+    private var stopped = false
+    private var pendingStop = false
+
+    /** Registers the session, letting a suspended [start] proceed. */
+    fun registerSession() {
+        sessionRegistered.complete(Unit)
+    }
+
+    override fun start(): Flow<ByteArray> = flow {
+        sessionRegistered.await()
+        // A stop that arrived before registration signals it, like
+        // AndroidAudioInput consuming a pending stop.
+        if (pendingStop) throw StopBeforeStartSignal()
+        while (!stopped) {
+            emit(ByteArray(3200))
+            delay(100)
+        }
+    }
+
+    override fun stop() {
+        if (sessionRegistered.isCompleted) {
+            stopped = true
+        } else {
+            pendingStop = true
+        }
+    }
+}
+
+/**
+ * Fake microphone whose flow completes as soon as [stop] lands, without
+ * emitting any chunk. Used to pin the ordering of the external-stop flag
+ * against the completion check (PR #68 review follow-up).
+ */
+private class ImmediateStopFakeAudioInput : AudioInput {
+    private val stopped = CompletableDeferred<Unit>()
+
+    override fun start(): Flow<ByteArray> = flow {
+        stopped.await()
+    }
+
+    override fun stop() {
+        stopped.complete(Unit)
     }
 }

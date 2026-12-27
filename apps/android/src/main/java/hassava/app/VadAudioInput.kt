@@ -20,6 +20,14 @@ import kotlinx.coroutines.flow.channelFlow
  *   speech was detected: the wrapper throws [HaException] with
  *   [HaError.NoSpeechDetected] after the delegate's flow completes, so
  *   silence is never sent to HA.
+ * - [stop] landing after this wrapper started collecting but before the
+ *   delegate registered its recorder session (the dispatcher hop in
+ *   [AndroidAudioInput]): a stop before recording, not a release during
+ *   capture, so the flow completes silently like a stop before [start]
+ *   (issue #67, PR #68 review). The delegate signals that case by completing
+ *   [start]'s flow with [StopBeforeStartSignal]; both cases can end the flow
+ *   with zero chunks, so the completion cause, not the chunk count,
+ *   separates them.
  *
  * Chunks emitted before speech starts are buffered (up to the no-speech
  * timeout) and sent once speech is detected, so the opening words are not
@@ -43,11 +51,17 @@ class VadAudioInput(
 ) : AudioInput {
 
     /**
-     * Set by [stop] when called externally (push-to-talk release, issue
-     * #38). After the delegate's flow completes, an external stop with no
-     * speech detected surfaces [HaError.NoSpeechDetected] locally instead
-     * of sending silence to HA. @Volatile because [stop] runs on the
-     * caller's thread while the flow collects on another.
+     * Set by [stop] when called externally while the flow is running
+     * (push-to-talk release, issue #38), before [stop] delegates to the
+     * input so the write happens-before any completion the stop causes
+     * (PR #68 review follow-up). After the delegate's flow completes, an
+     * external stop with no speech detected surfaces
+     * [HaError.NoSpeechDetected] locally instead of sending silence to HA.
+     * Not set when [stop] is called before [start] (issue #67); a stop that
+     * lands after [start] but before the delegate registered its session is
+     * suppressed by [StopBeforeStartSignal] at the completion check instead.
+     * @Volatile because [stop] runs on the caller's thread while the flow
+     * collects on another.
      */
     @Volatile
     private var externalStopRequested = false
@@ -94,32 +108,43 @@ class VadAudioInput(
         // are ignored so no audio after the endpoint reaches the core.
         var done = false
         try {
-            delegate.start().collect { chunk ->
-                if (done) return@collect
-                when (val action = state.process(chunk, autoEndpointEnabled)) {
-                    is VadState.Action.Send -> action.chunks.forEach { send(it) }
-                    VadState.Action.Buffer -> Unit
-                    VadState.Action.Stop -> {
-                        // Sustained silence after speech in tap mode: stop the
-                        // delegate, which completes its flow and thereby this
-                        // one. The core then sends the end-of-speech byte. The
-                        // done flag makes this terminal: a chunk already queued
-                        // by the recorder is never forwarded.
-                        done = true
-                        delegate.stop()
-                        return@collect
+            var stoppedBeforeStart = false
+            try {
+                delegate.start().collect { chunk ->
+                    if (done) return@collect
+                    when (val action = state.process(chunk, autoEndpointEnabled)) {
+                        is VadState.Action.Send -> action.chunks.forEach { send(it) }
+                        VadState.Action.Buffer -> Unit
+                        VadState.Action.Stop -> {
+                            // Sustained silence after speech in tap mode: stop the
+                            // delegate, which completes its flow and thereby this
+                            // one. The core then sends the end-of-speech byte. The
+                            // done flag makes this terminal: a chunk already queued
+                            // by the recorder is never forwarded.
+                            done = true
+                            delegate.stop()
+                            return@collect
+                        }
+                        VadState.Action.NoSpeech ->
+                            throw HaException(HaError.NoSpeechDetected)
                     }
-                    VadState.Action.NoSpeech ->
-                        throw HaException(HaError.NoSpeechDetected)
                 }
+            } catch (e: StopBeforeStartSignal) {
+                // The delegate recorded a stop that arrived before its session
+                // was registered (issue #67, PR #68 review): a stop before
+                // recording, not a release during capture. The signal travels
+                // with the flow completion, so this decision needs no
+                // cross-thread flag and cannot race the check below.
+                stoppedBeforeStart = true
             }
             // The delegate's flow completed. On an external stop (push-to-talk
             // release) with no speech detected, surface NoSpeechDetected
             // locally rather than sending silence to HA (issue #38). The
             // VAD's own auto-stop (silence after speech) and no-speech
             // timeout never reach this check: auto-stop had speech, and the
-            // timeout already threw inside the collect loop.
-            if (externalStopRequested && !state.hasDetectedSpeech) {
+            // timeout already threw inside the collect loop. A stop before
+            // recording arrives as StopBeforeStartSignal and skips the check.
+            if (!stoppedBeforeStart && externalStopRequested && !state.hasDetectedSpeech) {
                 throw HaException(HaError.NoSpeechDetected)
             }
         } finally {
@@ -128,7 +153,16 @@ class VadAudioInput(
     }
 
     override fun stop() {
-        externalStopRequested = true
+        // Flag the external stop BEFORE delegating: the write then
+        // happens-before any completion this stop causes (the delegate only
+        // completes after stop() has marked its session), so the completion
+        // check on the flow thread always observes it (PR #68 review
+        // follow-up). A stop before start() or before the delegate registered
+        // its session is not a release during capture: the delegate signals
+        // that case with StopBeforeStartSignal, which skips the check.
+        if (flowStarted) {
+            externalStopRequested = true
+        }
         delegate.stop()
         // The core calls [stop] in runVoice's finally even when cancellation
         // arrived before stt-start, so [start] never ran and its finally

@@ -317,6 +317,115 @@ class HaClientTest {
     }
 
     @Test
+    fun voiceRunBuffersAudioWhileConnectionWaitsAndSendsOnRecovery() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        transport.close()
+        runCurrent() // the drop is processed; the loop is in its backoff delay
+        val input = FakeAudioInput()
+        val events = mutableListOf<PipelineEvent>()
+        val job = launch { client.runVoice(input, FakeAudioOutput()).toList(events) }
+        // Capture starts at run start, before the connection wait (issue #67).
+        awaitUntil { input.startCount == 1 }
+
+        // Speech during the wait is captured, but nothing reaches HA: no run
+        // command and no audio on any transport.
+        input.send(byteArrayOf(1, 2))
+        input.send(byteArrayOf(3, 4))
+        runCurrent()
+        assertTrue(factory.transports.all { t -> t.sentTexts().none { it.contains("assist_pipeline/run") } })
+        assertTrue(factory.transports.all { t -> t.sent.none { it is HaFrame.Binary } })
+
+        // The user releases while still offline: the capture flow completes
+        // and the buffered chunks wait for the connection.
+        input.stop()
+
+        // The connection recovers; the run registers on the new transport.
+        awaitUntil { factory.connectCount >= 2 }
+        val second = factory.transports.last()
+        second.serverSends("""{"type":"auth_required"}""")
+        awaitUntil { second.sentTexts().isNotEmpty() }
+        second.serverSends("""{"type":"auth_ok"}""")
+        awaitUntil { second.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val id = lastRunCommand(second)["id"]!!.jsonPrimitive.intOrNull!!
+        second.serverSends("""{"id":$id,"type":"result","success":true,"result":null}""")
+        second.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-1","runner_data":{"stt_binary_handler_id":3}},"timestamp":"t"}}""",
+        )
+        second.serverSends(
+            """{"id":$id,"type":"event","event":{"type":"stt-start","data":{},"timestamp":"t"}}""",
+        )
+
+        // The buffered chunks flush in capture order, each prefixed with the
+        // handler id byte, then the handler byte alone marks the end of speech.
+        awaitUntil { second.sent.filterIsInstance<HaFrame.Binary>().size >= 3 }
+        val binaries = second.sent.filterIsInstance<HaFrame.Binary>()
+        assertEquals(listOf<Byte>(3, 1, 2), binaries[0].data.toList())
+        assertEquals(listOf<Byte>(3, 3, 4), binaries[1].data.toList())
+        assertEquals(listOf<Byte>(3), binaries[2].data.toList())
+
+        second.serverSends("""{"id":$id,"type":"event","event":{"type":"run-end","data":null,"timestamp":"t"}}""")
+        job.join()
+    }
+
+    @Test
+    fun audioFailureWhileConnectionWaitsSurfacesErrorWithoutRegistering() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        transport.close()
+        runCurrent() // the drop is processed; the loop is in its backoff delay
+        val events = mutableListOf<PipelineEvent>()
+        val job = launch { client.runVoice(DeniedAudioInput(), FakeAudioOutput()).toList(events) }
+        job.join()
+        // The microphone failed while the run waited for the connection: the
+        // error surfaces immediately, and no run is registered (issue #67).
+        assertTrue(events.any { it is PipelineEvent.Failed && it.code == "mic-permission-missing" })
+        assertTrue(factory.transports.all { t -> t.sentTexts().none { it.contains("assist_pipeline/run") } })
+    }
+
+    @Test
+    fun ordinaryCaptureFailureWhileConnectionWaitsSurfacesErrorWithoutRegistering() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        transport.close()
+        runCurrent() // the drop is processed; the loop is in its backoff delay
+        val events = mutableListOf<PipelineEvent>()
+        val job = launch { client.runVoice(FailingAudioInput(), FakeAudioOutput()).toList(events) }
+        job.join()
+        // An ordinary recorder exception (not an HaException) while the run
+        // waits for the connection also fails the run fast, without
+        // registering (issue #67 review): the waiter must not stay pending
+        // for a capture that already failed.
+        assertTrue(events.any { it is PipelineEvent.Failed && it.code == "audio-input" })
+        assertTrue(factory.transports.all { t -> t.sentTexts().none { it.contains("assist_pipeline/run") } })
+    }
+
+    @Test
+    fun audioFailureTiedWithConnectionRecoveryStillFailsWithoutRegistering() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        transport.close()
+        runCurrent() // the drop is processed; the loop is in its backoff delay
+        val input = FailOnCommandAudioInput()
+        val events = mutableListOf<PipelineEvent>()
+        val job = launch { client.runVoice(input, FakeAudioOutput()).toList(events) }
+        runCurrent() // capture starts; the run waits for the connection
+        // The connection recovers and the microphone fails in the same
+        // scheduler batch, the recovery first: the failure still wins the tie
+        // and the run fails without registering (issue #67, PR #68 review).
+        advanceTimeBy(15) // first backoff (10 ms): the retry connects
+        val second = factory.transports.last()
+        second.serverSends("""{"type":"auth_required"}""")
+        awaitUntil { second.sentTexts().isNotEmpty() }
+        second.serverSends("""{"type":"auth_ok"}""")
+        input.fail(IllegalStateException("AudioRecord.read failed: -3"))
+        runCurrent()
+        job.join()
+        assertTrue(events.any { it is PipelineEvent.Failed && it.code == "audio-input" })
+        assertTrue(factory.transports.all { t -> t.sentTexts().none { it.contains("assist_pipeline/run") } })
+    }
+
+    @Test
     fun eventForCancelledRunIsIgnored() = runTest {
         val factory = FakeTransportFactory()
         val (client, transport) = connectClient(factory)

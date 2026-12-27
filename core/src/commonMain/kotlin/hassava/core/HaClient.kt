@@ -3,10 +3,12 @@ package hassava.core
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ProducerScope
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -16,6 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -58,6 +61,15 @@ class HaClient(
 
         /** Attempts for a register or subscribe whose acknowledgement is lost (spec 02). */
         const val MAX_SESSION_ATTEMPTS = 3
+
+        /** Bound on the audio buffered before stt-start (issue #67): 300 chunks = 30 s at 100 ms per chunk, matching the watch's raise buffer. */
+        const val MAX_BUFFERED_AUDIO_CHUNKS = 300
+
+        /** The PipelineEvent.Failed code and PipelineFailure code for a capture failure (issue #67). */
+        const val AUDIO_INPUT_ERROR_CODE = "audio-input"
+
+        /** The PipelineFailure message when a capture failure carries no message of its own. */
+        const val AUDIO_INPUT_FAILURE_MESSAGE = "Audio input failed"
     }
 
     private val _state = MutableStateFlow(AssistState())
@@ -197,14 +209,18 @@ class HaClient(
 
     /**
      * Runs one voice command through the Assist pipeline (start_stage "stt",
-     * end_stage "tts", spec 01). Streams [audioInput] to HA once the stt-start
-     * event arrives, prefixing every binary chunk with the stt binary handler
-     * id byte; the input flow completing marks the end of speech (the handler
-     * byte alone). Plays the reply through [audioOutput] when tts-end arrives,
-     * with the URL resolved against the current HA URL. Starting to talk stops
-     * the playback of a previous reply. Pass the previous conversation id to
-     * ask a follow-up question in the same conversation. [owner] tags the run,
-     * so [cancelActiveRun] can retract only that owner's runs (issue #33).
+     * end_stage "tts", spec 01). Capture starts at run start: chunks are
+     * buffered until the stt-start event arrives, then sent to HA prefixed
+     * with the stt binary handler id byte, so speech during a connection wait
+     * and the opening word before stt-start are not lost (issue #67, owner
+     * decision: capture while waiting, like the watch's raise buffering).
+     * Sending stays gated on stt-start (spec 01 § Assist pipeline); the input
+     * flow completing marks the end of speech (the handler byte alone). Plays
+     * the reply through [audioOutput] when tts-end arrives, with the URL
+     * resolved against the current HA URL. Starting to talk stops the playback
+     * of a previous reply. Pass the previous conversation id to ask a
+     * follow-up question in the same conversation. [owner] tags the run, so
+     * [cancelActiveRun] can retract only that owner's runs (issue #33).
      */
     fun runVoice(
         audioInput: AudioInput,
@@ -214,7 +230,117 @@ class HaClient(
         deviceId: String? = null,
         owner: Any? = null,
     ): Flow<PipelineEvent> = channelFlow {
-        awaitConnected()
+        // Capture starts now, before the connection wait: chunks buffer in
+        // [audioChunks] until launchAudioJob drains them after stt-start.
+        // [audioFailure] completes when the input fails, so a failure during
+        // the connection wait can fail the run fast.
+        // The buffer is bounded like the watch's raise buffer
+        // (RaiseAudioInput): when it fills with no drainer — the connection
+        // is down and the user keeps talking — capture aborts gracefully
+        // instead of growing memory without bound, and the run sends what it
+        // has and ends speech.
+        val audioChunks = Channel<ByteArray>(MAX_BUFFERED_AUDIO_CHUNKS)
+        val audioFailure = CompletableDeferred<HaError>()
+        val captureJob = launchCaptureJob(audioInput, audioChunks, audioFailure)
+        try {
+            if (!awaitVoiceConnected(audioFailure)) return@channelFlow
+            runVoiceSession(
+                audioInput,
+                audioOutput,
+                audioChunks,
+                conversationId,
+                pipelineId,
+                deviceId,
+                owner,
+            )
+        } finally {
+            // Backstop for every exit path, including cancellation during the
+            // connection wait, where the session's finally never runs.
+            captureJob.cancel()
+            audioInput.stop()
+            audioChunks.close()
+        }
+    }
+
+    /**
+     * Captures the microphone into [audioChunks] until the input's flow ends
+     * (issue #67). A full buffer with no drainer — the connection is down and
+     * the user keeps talking — stops the input and closes the channel, so
+     * capture aborts gracefully instead of growing memory without bound. Any
+     * failure also completes [audioFailure], so a failure during the
+     * connection wait can fail the run fast: an [HaException] keeps its own
+     * error, any other exception maps to the audio-input pipeline failure.
+     */
+    private fun CoroutineScope.launchCaptureJob(
+        audioInput: AudioInput,
+        audioChunks: Channel<ByteArray>,
+        audioFailure: CompletableDeferred<HaError>,
+    ): Job = launch {
+        try {
+            audioInput.start().collect { chunk ->
+                if (!audioChunks.trySend(chunk).isSuccess) {
+                    audioInput.stop()
+                    audioChunks.close()
+                    return@collect
+                }
+            }
+            audioChunks.close()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: HaException) {
+            audioFailure.complete(e.error)
+            audioChunks.close(e)
+        } catch (e: Exception) {
+            // An ordinary recorder failure (for example AudioRecord.read
+            // returning a negative value) must also wake a run that still
+            // waits for the connection, exactly like an HaException does
+            // (issue #67 review): without this the run would stay pending
+            // and register on recovery for a capture that already failed.
+            audioFailure.complete(
+                HaError.PipelineFailure(AUDIO_INPUT_ERROR_CODE, e.message ?: AUDIO_INPUT_FAILURE_MESSAGE),
+            )
+            audioChunks.close(e)
+        }
+    }
+
+    /**
+     * Waits for the connection like [awaitConnectedForVoice]. Returns false
+     * when the audio failed while the run waited (for example the VAD's
+     * no-speech timeout, issue #67): the error is surfaced without
+     * registering a run, so there is nothing to unsubscribe. A login-expired
+     * error still propagates as [HaException], and cancellation propagates
+     * like it does from [awaitConnectedForVoice].
+     */
+    private suspend fun ProducerScope<PipelineEvent>.awaitVoiceConnected(
+        audioFailure: Deferred<HaError>,
+    ): Boolean {
+        try {
+            awaitConnectedForVoice(audioFailure)
+            return true
+        } catch (e: HaException) {
+            if (e.error is HaError.LoginExpired) throw e
+            send(PipelineEvent.Failed(failureCode(e.error), e.error.toString()))
+            return false
+        }
+    }
+
+    /**
+     * The connected part of a voice run ([runVoice]): registers the run,
+     * streams the captured audio once stt-start arrives and collects the
+     * server messages. Starting a run retires any active run, which stops a
+     * playing reply (spec 01: starting to talk stops playback). beginRun
+     * sends the run's first message under the same lock that allocates its
+     * id (spec 01: ids strictly increase on the wire).
+     */
+    private suspend fun ProducerScope<PipelineEvent>.runVoiceSession(
+        audioInput: AudioInput,
+        audioOutput: AudioOutput,
+        audioChunks: ReceiveChannel<ByteArray>,
+        conversationId: String?,
+        pipelineId: String?,
+        deviceId: String?,
+        owner: Any?,
+    ) {
         val messages = Channel<ServerMessage>(Channel.UNLIMITED)
         val runDeviceId = deviceId ?: currentDeviceId()
         // Completed with the handler id once HA is ready to receive audio.
@@ -223,10 +349,6 @@ class HaClient(
         var id: Int? = null
         var completed = false
         try {
-            // Starting a run retires any active run, which stops a playing
-            // reply (spec 01: starting to talk stops playback). beginRun
-            // sends the run's first message under the same lock that
-            // allocates its id (spec 01: ids strictly increase on the wire).
             val runId = beginRun(messages, ActiveAudio(audioInput, audioOutput), owner) {
                 voiceRunMessage(it, SAMPLE_RATE, conversationId, pipelineId, runDeviceId)
             }
@@ -234,7 +356,7 @@ class HaClient(
             updateStateIfCurrent(runId) {
                 it.copy(status = AssistStatus.LISTENING, transcript = null, replyText = null, error = null)
             }
-            audioJob = launchAudioJob(sttReady, audioInput, runId, this::send)
+            audioJob = launchAudioJob(sttReady, audioChunks, runId, this::send)
             completed = collectVoiceMessages(runId, messages, sttReady, audioOutput, conversationId, this::send)
         } catch (e: CancellationException) {
             throw e
@@ -257,19 +379,21 @@ class HaClient(
     }
 
     /**
-     * Streams the microphone to HA once [sttReady] completes with the handler
-     * id; the input flow completing sends the end-of-speech byte. Failures
-     * surface through [sendEvent] and end the run loop.
+     * Streams the captured microphone chunks to HA once [sttReady] completes
+     * with the handler id: first the chunks buffered while the connection was
+     * pending, then live ones (issue #67). The channel closing marks the end
+     * of speech; a close cause fails the run. Failures surface through
+     * [sendEvent] and end the run loop.
      */
     private fun CoroutineScope.launchAudioJob(
         sttReady: CompletableDeferred<Int>,
-        audioInput: AudioInput,
+        audioChunks: ReceiveChannel<ByteArray>,
         runId: Int,
         sendEvent: suspend (PipelineEvent) -> Unit,
     ): Job = launch {
         try {
             val handlerId = sttReady.await()
-            audioInput.start().collect { chunk ->
+            for (chunk in audioChunks) {
                 sendCommand(HaFrame.Binary(byteArrayOf(handlerId.toByte()) + chunk))
             }
             // The handler byte alone marks the end of speech (spec 01).
@@ -288,7 +412,7 @@ class HaClient(
         } catch (e: Exception) {
             failVoiceRun(
                 runId,
-                HaError.PipelineFailure("audio-input", e.message ?: "Audio input failed"),
+                HaError.PipelineFailure(AUDIO_INPUT_ERROR_CODE, e.message ?: AUDIO_INPUT_FAILURE_MESSAGE),
                 sendEvent,
             )
         }
@@ -916,6 +1040,32 @@ class HaClient(
         }
     }
 
+    /**
+     * Waits for the connection like [awaitConnected], but also fails fast when
+     * the audio capture failed while waiting (issue #67): the error is thrown
+     * as [HaException] so a voice run surfaces it without registering. The
+     * audio failure wins ties: an error that completed together with the
+     * connection recovery still fails the run without registering (PR #68
+     * review), instead of registering and surfacing later through the audio
+     * job. An exceptionally completed connect signal (stop, login expired)
+     * propagates from the select like it does from [CompletableDeferred.await].
+     */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private suspend fun awaitConnectedForVoice(audioFailure: Deferred<HaError>) {
+        while (true) {
+            _state.value.error?.let { error ->
+                if (error is HaError.LoginExpired) throw HaException(error)
+            }
+            if (audioFailure.isCompleted) throw HaException(audioFailure.getCompleted())
+            if (mutex.withLock { connected }) return
+            val signal = mutex.withLock { connectSignal }
+            select<Unit> {
+                signal.onAwait { }
+                audioFailure.onAwait { }
+            }
+        }
+    }
+
     /** Sends an unnumbered frame (audio binary); numbered messages go through [sendNumbered]. */
     private suspend fun sendCommand(frame: HaFrame) {
         val open = mutex.withLock { transport } ?: throw HaException(HaError.Unreachable)
@@ -940,16 +1090,18 @@ class HaClient(
         error: HaError,
         sendEvent: suspend (PipelineEvent) -> Unit,
     ) {
-        val code = when (error) {
-            is HaError.MicPermissionMissing -> "mic-permission-missing"
-            is HaError.NoSpeechDetected -> "no-speech-detected"
-            is HaError.PipelineFailure -> error.code
-            else -> "audio-input"
-        }
-        sendEvent(PipelineEvent.Failed(code, error.toString()))
+        sendEvent(PipelineEvent.Failed(failureCode(error), error.toString()))
         updateStateIfCurrent(id) { it.copy(status = AssistStatus.ERROR, error = error) }
         // Closing the run channel ends the run loop.
         mutex.withLock { pending[id] }?.close()
+    }
+
+    /** Maps an audio failure to the [PipelineEvent.Failed] code the app uses. */
+    private fun failureCode(error: HaError): String = when (error) {
+        is HaError.MicPermissionMissing -> "mic-permission-missing"
+        is HaError.NoSpeechDetected -> "no-speech-detected"
+        is HaError.PipelineFailure -> error.code
+        else -> AUDIO_INPUT_ERROR_CODE
     }
 
     /** Plays the tts-end audio URL through [audioOutput], resolved against the HA URL. */
