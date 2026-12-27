@@ -237,4 +237,83 @@ class RaiseSessionControllerTest {
         actions.runFinished?.invoke()
         assertEquals(RaiseSessionController.State.IDLE, c.state)
     }
+
+    @Test
+    fun runFinishedWithTheMicStillOpenClosesIt() {
+        val actions = FakeRaiseActions()
+        val c = controller(actions, probabilities = listOf(0.9f))
+        c.onRaise()
+        actions.chunkListener?.invoke(chunk())
+        // The run ends while the user is still talking (session timeout):
+        // the session cleanup must close the microphone it opened.
+        actions.runFinished?.invoke()
+        assertEquals(RaiseSessionController.State.IDLE, c.state)
+        assertEquals(
+            listOf("lightScreen", "acquire", "openMic", "vibrate", "startRun", "closeMic", "release", "releaseScreen"),
+            actions.calls,
+        )
+    }
+
+    @Test
+    fun chunkCallbackOfAnEndedSessionIsIgnored() {
+        val actions = FakeRaiseActions()
+        val c = controller(actions, probabilities = listOf(0.9f))
+        c.onRaise()
+        val staleChunk = actions.chunkListener
+        c.onWristDrop() // aborts the first session
+        c.onRaise() // a replacement session starts
+        assertEquals(RaiseSessionController.State.CAPTURING, c.state)
+        val callsBefore = actions.calls.size
+
+        // A chunk of the aborted session, delivered late, must not feed the
+        // replacement session's VAD (it would start a run on old audio).
+        staleChunk?.invoke(chunk())
+        assertEquals(callsBefore, actions.calls.size)
+        assertEquals(RaiseSessionController.State.CAPTURING, c.state)
+    }
+
+    @Test
+    fun runFinishedOfAnEndedSessionIsIgnored() {
+        val actions = FakeRaiseActions()
+        val c = controller(actions, probabilities = listOf(0.9f))
+        c.onRaise()
+        actions.chunkListener?.invoke(chunk())
+        val staleFinished = actions.runFinished
+        c.cancelSession() // ends the first session
+        c.onRaise() // a replacement session starts
+        actions.chunkListener?.invoke(chunk())
+        assertEquals(RaiseSessionController.State.RUN_ACTIVE, c.state)
+        val callsBefore = actions.calls.size
+
+        // The cancelled run's completion arrives late: it must not end the
+        // replacement session or release the connection a second time.
+        staleFinished?.invoke()
+        assertEquals(callsBefore, actions.calls.size)
+        assertEquals(RaiseSessionController.State.RUN_ACTIVE, c.state)
+
+        actions.runFinished?.invoke()
+        assertEquals(RaiseSessionController.State.IDLE, c.state)
+    }
+
+    @Test
+    fun stopCaptureEndsTheCaptureOfAnActiveRun() {
+        val actions = FakeRaiseActions()
+        val c = controller(actions, probabilities = listOf(0.9f))
+        c.onStopCapture() // idle: no-op
+        assertEquals(emptyList(), actions.calls)
+
+        c.onRaise()
+        c.onStopCapture() // capturing, no run yet: no-op
+        assertEquals(RaiseSessionController.State.CAPTURING, c.state)
+        assertEquals(false, actions.calls.contains("closeMic"))
+
+        actions.chunkListener?.invoke(chunk())
+        c.onStopCapture() // the app's stop tap during the run
+        assertEquals("closeMic", actions.calls.last())
+        assertEquals(RaiseSessionController.State.RUN_ACTIVE, c.state)
+
+        actions.runFinished?.invoke()
+        assertEquals(RaiseSessionController.State.IDLE, c.state)
+        assertEquals(1, actions.calls.count { it == "closeMic" })
+    }
 }

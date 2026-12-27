@@ -135,4 +135,22 @@ class RaiseAudioInputTest {
         input.start().collect { collected.add(it.toList()) }
         assertEquals(emptyList(), collected)
     }
+
+    @Test
+    fun chunkAcceptedBeforeAStopDuringTheCallbackIsStillBuffered() = runTest {
+        val delegate = ScriptedInput()
+        lateinit var input: RaiseAudioInput
+        // A wrist drop inside the VAD callback closes the microphone
+        // (closeMic calls stop) while the chunk is being processed.
+        input = RaiseAudioInput(delegate, backgroundScope, { input.stop() })
+        input.open()
+        delegate.emit(byteArrayOf(1))
+        runCurrent()
+
+        // The chunk was accepted before the stop: it must still reach the
+        // run instead of being discarded (CodeRabbit review, PR #56).
+        val collected = mutableListOf<List<Byte>>()
+        input.start().collect { collected.add(it.toList()) }
+        assertEquals(listOf(listOf<Byte>(1)), collected)
+    }
 }

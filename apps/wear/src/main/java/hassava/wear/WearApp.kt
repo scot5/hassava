@@ -85,7 +85,12 @@ private fun TalkScreen(state: WearUiState, viewModel: WearViewModel) {
     val raisePermissionsLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { granted ->
-        if (granted.all { it.value }) viewModel.setRaiseToTalkEnabled(true)
+        // An explicit microphone grant is required: all{} is true for an
+        // empty map, so a cancelled request must not enable the feature
+        // (CodeRabbit review, PR #56).
+        if (granted[Manifest.permission.RECORD_AUDIO] == true && granted.all { it.value }) {
+            viewModel.setRaiseToTalkEnabled(true)
+        }
     }
     val listening = state.status == AssistStatus.LISTENING
     val busy = listening ||
@@ -196,9 +201,9 @@ private fun TalkScreen(state: WearUiState, viewModel: WearViewModel) {
             onToggle = { toggleRaiseToTalk(state, viewModel, raisePermissionsLauncher) },
         )
 
-        // Cancel button (visible while a run is active or an invocation
-        // waits for the connection)
-        if (busy || waiting) {
+        // Cancel button (visible while a run is active, an invocation
+        // waits for the connection or a raise session is active)
+        if (busy || waiting || state.raiseSessionActive) {
             Button(
                 onClick = viewModel::cancelEverything,
                 modifier = Modifier.fillMaxWidth(),

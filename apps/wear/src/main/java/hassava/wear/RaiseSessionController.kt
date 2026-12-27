@@ -65,6 +65,10 @@ class RaiseSessionController(
     private val gateState: () -> RaiseGateState,
     private val actions: RaiseSessionActions,
     private val vadFactory: () -> RaiseVad,
+    /** Called after every state change, with the lock held; must not
+     * block. The service wires it to publish the session activity to the
+     * app UI (CodeRabbit review, PR #56). */
+    private val onStateChange: (State) -> Unit = {},
 ) {
 
     enum class State { IDLE, CAPTURING, RUN_ACTIVE }
@@ -74,7 +78,15 @@ class RaiseSessionController(
     var state = State.IDLE
         private set
 
+    /** Identity of the current session, bumped at every start and end.
+     * Callbacks that captured an older identity — a chunk already waiting
+     * for the lock, the completion of a cancelled run — are rejected, so an
+     * ended session cannot touch a replacement session or release the
+     * shared connection twice (CodeRabbit review, PR #56). */
+    private var generation = 0L
+
     private var input: AudioInput? = null
+    private var micOpen = false
     private var vad: RaiseVad? = null
 
     /** A raise signal from the wake-up tilt sensor (spec 00 B1). */
@@ -84,8 +96,9 @@ class RaiseSessionController(
         actions.lightScreen()
         actions.acquireConnection()
         val v = vadFactory()
+        val gen = ++generation
         val mic = try {
-            actions.openMic { chunk -> onChunk(chunk) }
+            actions.openMic { chunk -> onChunk(gen, chunk) }
         } catch (e: Exception) {
             // The microphone failed to open (permission revoked, recorder
             // error): end the session before it started.
@@ -95,20 +108,23 @@ class RaiseSessionController(
         }
         vad = v
         input = mic
-        state = State.CAPTURING
+        micOpen = true
+        setStateLocked(State.CAPTURING)
     }
 
     /** The wrist went down; the tilt sensor reports it (spec 00 B1). */
     fun onWristDrop() = synchronized(lock) {
         when (state) {
             State.CAPTURING -> abortLocked() // no speech: nothing is sent
-            State.RUN_ACTIVE -> input?.let { actions.closeMic(it) } // end of speech
+            State.RUN_ACTIVE -> closeMicLocked() // end of speech
             State.IDLE -> Unit
         }
     }
 
-    /** The run ended (run-end, error, cancel or timeout). */
-    fun onRunFinished() = synchronized(lock) {
+    /** The run ended (run-end, error, cancel or timeout). A completion
+     * callback of an ended or replaced session is ignored. */
+    private fun onRunFinished(gen: Long) = synchronized(lock) {
+        if (gen != generation) return@synchronized
         endLocked()
     }
 
@@ -121,7 +137,7 @@ class RaiseSessionController(
      * run and end the session. No-op when idle. */
     fun cancelSession() = synchronized(lock) {
         if (state == State.IDLE) return@synchronized
-        input?.let { actions.closeMic(it) }
+        closeMicLocked()
         actions.cancelRun()
         endLocked()
     }
@@ -136,32 +152,61 @@ class RaiseSessionController(
         if (state == State.CAPTURING) abortLocked()
     }
 
-    private fun onChunk(chunk: ByteArray) = synchronized(lock) {
+    /** The app's stop tap while a raise run is active: end the capture so
+     * the run completes with the audio captured so far (spec 01 § Later:
+     * raise to talk; CodeRabbit review, PR #56). No-op in any other
+     * state. */
+    fun onStopCapture() = synchronized(lock) {
+        if (state == State.RUN_ACTIVE) closeMicLocked()
+    }
+
+    private fun onChunk(gen: Long, chunk: ByteArray) = synchronized(lock) {
+        if (gen != generation) return@synchronized // an ended or replaced session
         if (state == State.IDLE) return@synchronized
         when (vad?.process(chunk)) {
             RaiseVad.Event.SPEECH_STARTED -> {
-                state = State.RUN_ACTIVE
+                setStateLocked(State.RUN_ACTIVE)
                 actions.vibrate()
                 val mic = input ?: return@synchronized
-                actions.startRun(mic) { onRunFinished() }
+                actions.startRun(mic) { onRunFinished(gen) }
             }
-            RaiseVad.Event.SPEECH_ENDED -> input?.let { actions.closeMic(it) }
+            RaiseVad.Event.SPEECH_ENDED -> closeMicLocked()
             RaiseVad.Event.NO_SPEECH -> abortLocked()
             null -> Unit
         }
     }
 
+    /** Closes the microphone at most once per session, so a session never
+     * releases its resources twice (CodeRabbit review, PR #56). */
+    private fun closeMicLocked() {
+        if (!micOpen) return
+        micOpen = false
+        input?.let { actions.closeMic(it) }
+    }
+
     /** No speech (or a raise aborted before any run): close and reset. */
     private fun abortLocked() {
-        input?.let { actions.closeMic(it) }
+        closeMicLocked()
         endLocked()
     }
 
     private fun endLocked() {
+        // Invalidate the late callbacks of this session.
+        generation++
+        // The service can end a session while the microphone is still open
+        // (connection or session timeout): close it before dropping the
+        // input, or capture continues with no owner (CodeRabbit review,
+        // PR #56).
+        closeMicLocked()
         input = null
         vad = null
         actions.releaseConnection()
         actions.releaseScreen()
-        state = State.IDLE
+        setStateLocked(State.IDLE)
+    }
+
+    private fun setStateLocked(newState: State) {
+        state = newState
+        onStateChange(newState)
     }
 }

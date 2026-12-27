@@ -60,9 +60,14 @@ class RaiseAudioInput(
             try {
                 delegate.start().collect { chunk ->
                     if (stopped) return@collect
+                    // Buffer before the VAD callback: the callback runs
+                    // under the controller lock, and a wrist drop on another
+                    // thread can close the microphone while it runs. A chunk
+                    // accepted before that must still reach the run
+                    // (CodeRabbit review, PR #56).
+                    val buffered = chunks.trySend(chunk).isSuccess
                     onChunk(chunk)
-                    if (stopped) return@collect
-                    if (chunks.trySend(chunk).isFailure) {
+                    if (!buffered) {
                         // Buffer full with no collector: abort the capture.
                         stopped = true
                         delegate.stop()

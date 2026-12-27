@@ -31,6 +31,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import hassava.core.AssistStatus
 import hassava.core.AudioInput
+import hassava.core.HaException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -140,6 +141,11 @@ class RaiseToTalkService : Service(), RaiseSessionActions {
             gateState = { currentGateState().also { log("gates: $it") } },
             actions = this,
             vadFactory = { RaiseVad(detector()) },
+            onStateChange = { state ->
+                // Publish the session activity so the app shows Cancel and
+                // routes the stop tap while a raise session is active.
+                ActiveRaiseSession.setActive(state != RaiseSessionController.State.IDLE)
+            },
         )
         ActiveRaiseSession.controller = controller
     }
@@ -384,8 +390,17 @@ class RaiseToTalkService : Service(), RaiseSessionActions {
                 log("startRun: client ready, running")
                 // A session bounded in time: an unreachable HA must not
                 // keep the raise session open forever.
-                withTimeoutOrNull(SESSION_TIMEOUT_MS) {
-                    client.runVoice(input, WearAudioOutput(), owner = raiseOwner).collect { }
+                try {
+                    withTimeoutOrNull(SESSION_TIMEOUT_MS) {
+                        client.runVoice(input, WearAudioOutput(), owner = raiseOwner).collect { }
+                    }
+                } catch (e: HaException) {
+                    // A rejected token (LoginExpired) throws from
+                    // awaitConnected before the run's own error handling;
+                    // end the session instead of crashing the process
+                    // (CodeRabbit review, PR #56). CancellationException is
+                    // not an HaException, so cancellation still propagates.
+                    log("startRun: run failed: ${e.error}")
                 }
                 log("startRun: run collection ended")
                 client.cancelActiveRun(raiseOwner)

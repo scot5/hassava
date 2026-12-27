@@ -36,6 +36,11 @@ data class WearUiState(
      * auto-listening (CodeRabbit review, PR #52: the wait must be visible
      * and cancellable). */
     val autoListenPending: Boolean = false,
+    /** True while a raise-to-talk session is active (the service owns the
+     * microphone or a run): the Cancel button shows and cancels it, and
+     * the stop tap ends its capture (spec 01 § Later: raise to talk §
+     * Rules: cancelling is one tap; CodeRabbit review, PR #56). */
+    val raiseSessionActive: Boolean = false,
 )
 
 /**
@@ -145,6 +150,14 @@ class WearViewModel(
                 control.enabled.collect { on ->
                     _uiState.update { it.copy(raiseToTalkEnabled = on) }
                 }
+            }
+        }
+        // A raise session started while the app was closed is still
+        // visible and cancellable from this screen (spec 01 § Later:
+        // raise to talk § Rules: cancelling is one tap).
+        viewModelScope.launch {
+            ActiveRaiseSession.active.collect { active ->
+                _uiState.update { it.copy(raiseSessionActive = active) }
             }
         }
     }
@@ -288,9 +301,17 @@ class WearViewModel(
         return true
     }
 
-    /** Second tap: stop the audio input, sending the speech (spec 01). */
+    /** Second tap: stop the audio input, sending the speech (spec 01).
+     * When this screen has no input of its own, a raise session owns the
+     * displayed run and the tap ends its capture so the run completes
+     * with the audio captured so far (CodeRabbit review, PR #56). */
     fun stopTalking() {
-        currentInput?.stop()
+        val input = currentInput
+        if (input != null) {
+            input.stop()
+        } else {
+            ActiveRaiseSession.stopCapture()
+        }
     }
 
     /** Cancel (spec 01): works from every active state, and withdraws a

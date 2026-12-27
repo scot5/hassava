@@ -124,4 +124,59 @@ class WearViewModelRaiseToTalkTest {
             Dispatchers.resetMain()
         }
     }
+
+    @Test
+    fun raiseSessionActivityShowsInTheUiState() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val vm = newViewModel(null)
+            runCurrent()
+            assertFalse(vm.uiState.value.raiseSessionActive)
+
+            // The service reports a session start and end (CodeRabbit
+            // review, PR #56: Cancel must show while a raise session is
+            // active, even when the app was closed at the raise).
+            ActiveRaiseSession.setActive(true)
+            runCurrent()
+            assertTrue(vm.uiState.value.raiseSessionActive)
+
+            ActiveRaiseSession.setActive(false)
+            runCurrent()
+            assertFalse(vm.uiState.value.raiseSessionActive)
+        } finally {
+            ActiveRaiseSession.setActive(false)
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun stopTalkingEndsTheCaptureOfARaiseRun() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val vm = newViewModel(null)
+            val actions = FakeRaiseActions()
+            val controller = RaiseSessionController(
+                gateState = { RaiseGateState(enabled = true, batteryPercent = 80) },
+                actions = actions,
+                vadFactory = { RaiseVad(FakeVadDetector(listOf(0.9f))) },
+            )
+            ActiveRaiseSession.controller = controller
+            try {
+                controller.onRaise()
+                actions.chunkListener?.invoke(ByteArray(3200))
+                assertEquals(RaiseSessionController.State.RUN_ACTIVE, controller.state)
+
+                // The screen has no input of its own: the stop tap ends the
+                // raise session's capture so the run completes with the
+                // audio captured so far (CodeRabbit review, PR #56).
+                vm.stopTalking()
+                assertEquals("closeMic", actions.calls.last())
+                assertEquals(RaiseSessionController.State.RUN_ACTIVE, controller.state)
+            } finally {
+                ActiveRaiseSession.controller = null
+            }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
 }
