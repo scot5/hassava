@@ -160,11 +160,35 @@ class RaiseSessionController(
         if (state == State.RUN_ACTIVE) closeMicLocked()
     }
 
+    /** A gate condition turned false mid-session (off the wrist, charging,
+     * in a call): stop listening — close the microphone and cancel the run
+     * so nothing more is sent (owner decision 2026-12-27, CodeRabbit
+     * review PR #56). No-op when idle. */
+    fun onGateViolated() = synchronized(lock) {
+        when (state) {
+            State.CAPTURING -> abortLocked() // no speech yet: nothing was sent
+            State.RUN_ACTIVE -> {
+                closeMicLocked()
+                actions.cancelRun()
+                endLocked()
+            }
+            State.IDLE -> Unit
+        }
+    }
+
     private fun onChunk(gen: Long, chunk: ByteArray) = synchronized(lock) {
         if (gen != generation) return@synchronized // an ended or replaced session
         if (state == State.IDLE) return@synchronized
         when (vad?.process(chunk)) {
             RaiseVad.Event.SPEECH_STARTED -> {
+                // One run at a time (spec 01 § State machine): a manual run
+                // may have started while this session was capturing. The
+                // raise yields — abort instead of replacing the manual run
+                // (owner decision 2026-12-27, CodeRabbit review PR #56).
+                if (gateState().runActive) {
+                    abortLocked()
+                    return@synchronized
+                }
                 setStateLocked(State.RUN_ACTIVE)
                 actions.vibrate()
                 val mic = input ?: return@synchronized

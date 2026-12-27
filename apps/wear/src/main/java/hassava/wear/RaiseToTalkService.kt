@@ -114,6 +114,7 @@ class RaiseToTalkService : Service(), RaiseSessionActions {
     private var wakeLock: PowerManager.WakeLock? = null
     private var vibrator: Vibrator? = null
     private var detector: SileroVadDetector? = null
+    private var modeListener: AudioManager.OnModeChangedListener? = null
 
     /** Off-body sensor state; true (fail-open) until the sensor says
      * otherwise or when the sensor is absent (spec 00 B6 unverified,
@@ -177,6 +178,7 @@ class RaiseToTalkService : Service(), RaiseSessionActions {
             registerTiltSensor()
             registerOffBodySensor()
             registerBatteryReceiver()
+            registerCallStateListener()
         }
         return START_STICKY
     }
@@ -190,6 +192,11 @@ class RaiseToTalkService : Service(), RaiseSessionActions {
         tiltListener?.let { sensorManager?.unregisterListener(it) }
         offBodyListener?.let { sensorManager?.unregisterListener(it) }
         batteryReceiver?.let { runCatching { unregisterReceiver(it) } }
+        modeListener?.let { listener ->
+            if (Build.VERSION.SDK_INT >= 31) {
+                getSystemService(AudioManager::class.java)?.removeOnModeChangedListener(listener)
+            }
+        }
         runJob?.cancel()
         scope.cancel()
         captureScope.cancel()
@@ -238,6 +245,21 @@ class RaiseToTalkService : Service(), RaiseSessionActions {
             mode == AudioManager.MODE_IN_COMMUNICATION
     }
 
+    /** A call starting mid-session stops the listening (owner decision
+     * 2026-12-27, CodeRabbit review PR #56). The mode-change listener
+     * needs API 31; below that the in-call gate is only checked at raise
+     * time. */
+    private fun registerCallStateListener() {
+        if (Build.VERSION.SDK_INT < 31) return
+        val audioManager = getSystemService(AudioManager::class.java) ?: return
+        val listener = AudioManager.OnModeChangedListener {
+            log("audio mode changed")
+            if (isInCall()) controller.onGateViolated()
+        }
+        modeListener = listener
+        audioManager.addOnModeChangedListener(ContextCompat.getMainExecutor(this), listener)
+    }
+
     // --- Sensors ---
 
     private fun registerTiltSensor() {
@@ -282,6 +304,11 @@ class RaiseToTalkService : Service(), RaiseSessionActions {
             override fun onSensorChanged(event: SensorEvent) {
                 onWrist = event.values[0] == 1f
                 log("off-body event: onWrist=$onWrist")
+                // Off the wrist mid-session: stop listening (owner decision
+                // 2026-12-27, CodeRabbit review PR #56). The value mapping
+                // is unverified (spec 00 B6, issue #50); an absent sensor
+                // fails open and never reports off-wrist.
+                if (!onWrist) controller.onGateViolated()
             }
 
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
@@ -296,6 +323,9 @@ class RaiseToTalkService : Service(), RaiseSessionActions {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 log("battery changed")
+                // Charging mid-session: stop listening (owner decision
+                // 2026-12-27, CodeRabbit review PR #56).
+                if (batteryState().second) controller.onGateViolated()
                 controller.onBatteryChanged()
             }
         }

@@ -104,13 +104,13 @@ Raise the watch and speak, with no wake word or button. Implemented in `apps/wea
 ### Rules
 
 - Off by default. Tap-to-toggle (a toggle: tap to start, tap to stop and send) always remains available through the app and a tile. On the watch, tap-to-toggle replaces the original hold-to-talk design (owner decision 2026-12-27, issue #48); on the phone, both tap-to-talk and hold-to-talk are available (issue #38). The second tap stays the end-of-speech signal in tap mode; the on-device VAD serves raise to talk.
-- Do not listen when the watch is off the wrist (off-body sensor; its value mapping is documented but unverified — spec 00 B6, issue #50; an absent sensor fails open), charging, or in a call. Theater and bedtime mode hold back raise-to-wake at the system level, so no raise signal arrives in them (owner observation 2026-12-27; verification is spec 00 B6, issue #50).
+- Do not listen when the watch is off the wrist (off-body sensor; its value mapping is documented but unverified — spec 00 B6, issue #50; an absent sensor fails open), charging, or in a call. Theater and bedtime mode hold back raise-to-wake at the system level, so no raise signal arrives in them (owner observation 2026-12-27; verification is spec 00 B6, issue #50). The gates are enforced ongoing, not only at the raise (owner decision 2026-12-27, CodeRabbit review of PR #56): an active session stops listening — microphone closed, run cancelled — when the off-body sensor reports off-wrist, when charging starts, or when a call starts mid-session (the call-state listener needs API 31; below that the in-call gate is checked at raise time only).
 - The app toggle is the pause option. A battery level below 20% (owner decision 2026-12-27), discharging, switches the feature itself off.
 - A screen-on from a touch or a notification is not a raise: only tilt sensor events start a session, so screen-on events are ignored entirely.
 - Speech near the watch may be somebody else talking. The screen lights and the watch vibrates when speech starts, and cancelling is one tap (the app's Cancel button cancels an active raise session too).
 - Commands such as PC shutdown keep their countdown, which limits the damage of a false trigger.
 - Accelerometer-based raise detection is forbidden (spec 00 E3: the CPU never slept, about 5.5% an hour).
-- One run at a time: a raise during an active run (tap-to-talk or a previous raise) is ignored (§ State machine).
+- One run at a time in both directions (owner decision 2026-12-27, CodeRabbit review of PR #56): a raise during an active run (tap-to-talk or a previous raise) is ignored (§ State machine), and when a manual run is active (listening, processing or speaking) at the moment raise speech is detected, the raise yields — the raise session aborts instead of replacing the manual run. A manual run still waiting for the connection is not yet visible in the shared status and can be replaced; that window is accepted for now.
 
 ### Phase 0 results behind this design (spec 00)
 

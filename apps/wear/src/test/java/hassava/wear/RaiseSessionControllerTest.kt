@@ -316,4 +316,58 @@ class RaiseSessionControllerTest {
         assertEquals(RaiseSessionController.State.IDLE, c.state)
         assertEquals(1, actions.calls.count { it == "closeMic" })
     }
+
+    @Test
+    fun gateViolatedMidSessionStopsListening() {
+        val actions = FakeRaiseActions()
+        val c = controller(actions)
+        c.onGateViolated() // idle: no-op
+        assertEquals(emptyList(), actions.calls)
+
+        // Capturing (off-wrist, charging or in-call mid-session): abort,
+        // nothing was sent.
+        c.onRaise()
+        c.onGateViolated()
+        assertEquals(RaiseSessionController.State.IDLE, c.state)
+        assertEquals(
+            listOf("lightScreen", "acquire", "openMic", "closeMic", "release", "releaseScreen"),
+            actions.calls,
+        )
+
+        // During a run: close the microphone, cancel the run, end the
+        // session so nothing more is sent.
+        val actions2 = FakeRaiseActions()
+        val c2 = controller(actions2, probabilities = listOf(0.9f))
+        c2.onRaise()
+        actions2.chunkListener?.invoke(chunk())
+        c2.onGateViolated()
+        assertEquals(RaiseSessionController.State.IDLE, c2.state)
+        assertEquals(
+            listOf("closeMic", "cancelRun", "release", "releaseScreen"),
+            actions2.calls.takeLast(4),
+        )
+    }
+
+    @Test
+    fun speechYieldsToAManualRunThatStartedMeanwhile() {
+        val actions = FakeRaiseActions()
+        var gate = RaiseGateState(enabled = true, batteryPercent = 80)
+        val c = RaiseSessionController(
+            gateState = { gate },
+            actions = actions,
+            vadFactory = { RaiseVad(FakeVadDetector(listOf(0.9f))) },
+        )
+        c.onRaise()
+        // A manual tap-to-talk run started while this session was
+        // capturing (owner decision 2026-12-27: the raise yields).
+        gate = gate.copy(runActive = true)
+        actions.chunkListener?.invoke(chunk())
+        assertEquals(RaiseSessionController.State.IDLE, c.state)
+        assertEquals(false, actions.calls.contains("startRun"))
+        assertEquals(false, actions.calls.contains("vibrate"))
+        assertEquals(
+            listOf("lightScreen", "acquire", "openMic", "closeMic", "release", "releaseScreen"),
+            actions.calls,
+        )
+    }
 }
