@@ -1036,11 +1036,11 @@ class HaClient(
      * Waits for the connection like [awaitConnected], but also fails fast when
      * the audio capture failed while waiting (issue #67): the error is thrown
      * as [HaException] so a voice run surfaces it without registering. The
-     * connected check wins ties, so an audio error that arrives together with
-     * the connection still surfaces through the registered run's audio job,
-     * exactly like an error after stt-start. An exceptionally completed
-     * connect signal (stop, login expired) propagates from the select like it
-     * does from [CompletableDeferred.await].
+     * audio failure wins ties: an error that completed together with the
+     * connection recovery still fails the run without registering (PR #68
+     * review), instead of registering and surfacing later through the audio
+     * job. An exceptionally completed connect signal (stop, login expired)
+     * propagates from the select like it does from [CompletableDeferred.await].
      */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private suspend fun awaitConnectedForVoice(audioFailure: Deferred<HaError>) {
@@ -1048,8 +1048,8 @@ class HaClient(
             _state.value.error?.let { error ->
                 if (error is HaError.LoginExpired) throw HaException(error)
             }
-            if (mutex.withLock { connected }) return
             if (audioFailure.isCompleted) throw HaException(audioFailure.getCompleted())
+            if (mutex.withLock { connected }) return
             val signal = mutex.withLock { connectSignal }
             select<Unit> {
                 signal.onAwait { }

@@ -401,6 +401,31 @@ class HaClientTest {
     }
 
     @Test
+    fun audioFailureTiedWithConnectionRecoveryStillFailsWithoutRegistering() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        transport.close()
+        runCurrent() // the drop is processed; the loop is in its backoff delay
+        val input = FailOnCommandAudioInput()
+        val events = mutableListOf<PipelineEvent>()
+        val job = launch { client.runVoice(input, FakeAudioOutput()).toList(events) }
+        runCurrent() // capture starts; the run waits for the connection
+        // The connection recovers and the microphone fails in the same
+        // scheduler batch, the recovery first: the failure still wins the tie
+        // and the run fails without registering (issue #67, PR #68 review).
+        advanceTimeBy(15) // first backoff (10 ms): the retry connects
+        val second = factory.transports.last()
+        second.serverSends("""{"type":"auth_required"}""")
+        awaitUntil { second.sentTexts().isNotEmpty() }
+        second.serverSends("""{"type":"auth_ok"}""")
+        input.fail(IllegalStateException("AudioRecord.read failed: -3"))
+        runCurrent()
+        job.join()
+        assertTrue(events.any { it is PipelineEvent.Failed && it.code == "audio-input" })
+        assertTrue(factory.transports.all { t -> t.sentTexts().none { it.contains("assist_pipeline/run") } })
+    }
+
+    @Test
     fun eventForCancelledRunIsIgnored() = runTest {
         val factory = FakeTransportFactory()
         val (client, transport) = connectClient(factory)

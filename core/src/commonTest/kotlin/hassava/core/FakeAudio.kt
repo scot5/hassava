@@ -49,6 +49,24 @@ internal class FailingAudioInput : AudioInput {
     }
 }
 
+/** Fake microphone that fails on demand with an ordinary exception, so a
+ * test can time the failure against the connection recovery. */
+internal class FailOnCommandAudioInput : AudioInput {
+    private val failSignal = CompletableDeferred<Throwable>()
+
+    override fun start(): Flow<ByteArray> = flow {
+        throw failSignal.await()
+    }
+
+    fun fail(error: Throwable) {
+        failSignal.complete(error)
+    }
+
+    override fun stop() {
+        // Nothing to stop: the flow ends by failing or by cancellation.
+    }
+}
+
 /** Scriptable fake speaker: [play] suspends until [finishPlayback] or [stop]. */
 internal class FakeAudioOutput : AudioOutput {
     val played = mutableListOf<String>()
