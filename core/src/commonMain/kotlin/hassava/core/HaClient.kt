@@ -64,6 +64,12 @@ class HaClient(
 
         /** Bound on the audio buffered before stt-start (issue #67): 300 chunks = 30 s at 100 ms per chunk, matching the watch's raise buffer. */
         const val MAX_BUFFERED_AUDIO_CHUNKS = 300
+
+        /** The PipelineEvent.Failed code and PipelineFailure code for a capture failure (issue #67). */
+        const val AUDIO_INPUT_ERROR_CODE = "audio-input"
+
+        /** The PipelineFailure message when a capture failure carries no message of its own. */
+        const val AUDIO_INPUT_FAILURE_MESSAGE = "Audio input failed"
     }
 
     private val _state = MutableStateFlow(AssistState())
@@ -290,7 +296,9 @@ class HaClient(
             // waits for the connection, exactly like an HaException does
             // (issue #67 review): without this the run would stay pending
             // and register on recovery for a capture that already failed.
-            audioFailure.complete(HaError.PipelineFailure("audio-input", e.message ?: "Audio input failed"))
+            audioFailure.complete(
+                HaError.PipelineFailure(AUDIO_INPUT_ERROR_CODE, e.message ?: AUDIO_INPUT_FAILURE_MESSAGE),
+            )
             audioChunks.close(e)
         }
     }
@@ -404,7 +412,7 @@ class HaClient(
         } catch (e: Exception) {
             failVoiceRun(
                 runId,
-                HaError.PipelineFailure("audio-input", e.message ?: "Audio input failed"),
+                HaError.PipelineFailure(AUDIO_INPUT_ERROR_CODE, e.message ?: AUDIO_INPUT_FAILURE_MESSAGE),
                 sendEvent,
             )
         }
@@ -1093,7 +1101,7 @@ class HaClient(
         is HaError.MicPermissionMissing -> "mic-permission-missing"
         is HaError.NoSpeechDetected -> "no-speech-detected"
         is HaError.PipelineFailure -> error.code
-        else -> "audio-input"
+        else -> AUDIO_INPUT_ERROR_CODE
     }
 
     /** Plays the tts-end audio URL through [audioOutput], resolved against the HA URL. */
