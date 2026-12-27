@@ -96,9 +96,19 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context) {
         super.onShow(args, source)
         owner.handleLifecycleEvent(Lifecycle.Event.ON_START)
         owner.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        // Microphone access while the sheet floats over another app
+        // (spec 06 § Assistant sheet): a while-in-use grant is rejected
+        // there, so the session service promotes itself to a microphone
+        // foreground service for as long as the sheet is visible. Requested
+        // before the invocation starts the run, so the capability exists
+        // before recording begins (CodeRabbit review of PR #44); a refusal
+        // is still only logged — the sheet keeps working with the
+        // while-in-use limits (deliberate, spec 06).
+        setMicForeground(true)
         // Re-showing after a hide holds the connection again (spec 06:
-        // hiding counts as closing).
-        viewModel?.onShown()
+        // hiding counts as closing) and starts listening right away
+        // (issue #35: the gesture invocation begins a voice run).
+        viewModel?.onInvocation()
     }
 
     override fun onHide() {
@@ -108,6 +118,7 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context) {
         // retract this session's run, delete its thread and release its
         // hold on the shared connection.
         viewModel?.onHidden()
+        setMicForeground(false)
         super.onHide()
     }
 
@@ -121,7 +132,19 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context) {
         // Clears the ViewModel, which retracts the session's own run and
         // releases its hold on the shared connection (issue #33).
         owner.viewModelStore.clear()
+        setMicForeground(false)
         super.onDestroy()
+    }
+
+    /**
+     * Promotes the session service to a microphone foreground service while
+     * the sheet is shown, and drops the promotion when it hides (spec 06 §
+     * Assistant sheet). The session context is the [HassavaSessionService]
+     * that created this session.
+     */
+    private fun setMicForeground(shown: Boolean) {
+        val service = context as? HassavaSessionService ?: return
+        if (shown) service.showMicForeground() else service.hideMicForeground()
     }
 
     override fun onComputeInsets(outInsets: Insets?) {

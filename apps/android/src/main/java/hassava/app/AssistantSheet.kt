@@ -52,10 +52,12 @@ internal val DISMISS_DRAG_THRESHOLD = 120.dp
 /**
  * The assistant sheet (issue #33, spec 06 § Assistant sheet): a partial
  * bottom sheet over the current app with the session's chat thread, the run
- * status and a hold-to-talk button — no settings, clear or typed input. When
- * hassava is not configured yet, or the microphone permission is missing, the
- * sheet says so and offers to open the main app. A saved ws:// profile shows
- * its cleartext warning here too (spec 01), as on the main screen.
+ * status and a hold-to-talk button — no settings, clear or typed input.
+ * Invoked with the system assistant gesture, it starts listening right away
+ * (issue #35). When hassava is not configured yet, or the microphone
+ * permission is missing, the sheet says so and offers to open the main app.
+ * A saved ws:// profile shows its cleartext warning here too (spec 01), as on
+ * the main screen.
  *
  * The handle at the top is draggable: dragging the sheet down past
  * [DISMISS_DRAG_THRESHOLD] dismisses the session ([onDismiss]); below the

@@ -167,9 +167,41 @@ improvements come first (SPEC.md). Area: `app`.
   warning and an action that opens the main app. If the microphone permission
   is missing, the sheet says so and offers the same action; the main app
   requests the permission on its own hold-to-talk press.
-- **Follow-up.** Starting to listen immediately on invocation is split off
-  (issue #35); the sheet ships with the hold-to-talk button (owner decision
-  2026-12-25).
+- **Listen on invocation.** When the system assistant gesture shows the
+  session, the sheet starts a voice run immediately instead of waiting for
+  the talk button (issue #35, owner decision 2026-12-26). The run starts in
+  tap mode (issue #38): the on-device VAD (issue #37) ends speech on
+  silence, and Cancel stays reachable in every active state (spec 01 §
+  State machine) — a second tap on the button cancels, as does the cancel
+  control on the pending bubble. Auto-listen is skipped when no valid HA
+  profile is stored or the microphone permission is missing; the sheet
+  shows its warning and the button keeps its permission hint. On a cold
+  start the run starts once the shared connection leaves DISCONNECTED
+  (authenticated, or failed — where it waits for the connection like a
+  button press does, issue #30); while any run is active or a reply plays,
+  auto-listen refuses and the user talks via the button (spec 01: one run at
+  a time) — an explicit button press still interrupts a playing reply
+  (CodeRabbit review of PR #44). Hiding the sheet cancels a pending auto-listen, so a hidden
+  session never starts a run when the connection recovers. What happens
+  after a reply — listen again automatically for follow-up questions or
+  fall back to the button — is still open (owner decision pending, split
+  off from issue #35).
+- **Microphone while floating.** The sheet floats over other apps, where
+  Android no longer counts hassava as in-use: with a while-in-use
+  microphone grant the system then rejects microphone access and the
+  recorder receives silence, which the VAD reports as "No speech detected"
+  (found on device 2026-12-26, Galaxy Tab SM-X620, Android 17 — the main
+  app recorded fine, the sheet did not; app ops showed the rejection at
+  each invocation). While the session is shown, `HassavaSessionService`
+  therefore promotes itself to a microphone foreground service
+  (`foregroundServiceType="microphone"`), which permits microphone access
+  from the background; the promotion stops when the sheet hides or the
+  session ends, so the microphone capability exists only while the sheet
+  is visible. The foreground service shows an ongoing notification while
+  the sheet is open. Verified on device 2026-12-27 (Galaxy Tab SM-X620,
+  Android 17, owner report + adb log): invoked over the home screen, the
+  microphone app op was noted, the recorder ran and the spoken reply
+  played.
 - **Android 12+.** On Android 11 and earlier the platform requires a
   `RecognitionService` component in the voice interaction service
   description, which hassava does not provide; the assistant sheet targets
@@ -183,4 +215,6 @@ improvements come first (SPEC.md). Area: `app`.
 - [ ] The hold button does not move while a gesture is in progress
 - [ ] Typed input works as an alternative to hold-to-talk
 - [ ] The assistant sheet opens over the current app with its own session thread and hold-to-talk (on device)
+- [x] The assistant sheet starts listening immediately when invoked with the system assistant gesture (on device; verified 2026-12-27, Galaxy Tab SM-X620, Android 17)
+- [x] The assistant sheet records speech while floating over another app (on device; verified 2026-12-27 over the home screen, Galaxy Tab SM-X620, Android 17)
 - [ ] The sheet's thread and conversation id stay separate from the main app's thread

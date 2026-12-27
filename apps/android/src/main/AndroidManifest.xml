@@ -2,6 +2,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Microphone foreground service while the assistant sheet is shown:
+         a while-in-use microphone grant is rejected when the sheet floats
+         over another app (spec 06 § Assistant sheet). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <!-- Normal permission, granted at install time: the volume command sets
          the music stream volume (spec 02). -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
@@ -45,6 +50,7 @@
         <service
             android:name=".HassavaSessionService"
             android:exported="true"
-            android:permission="android.permission.BIND_VOICE_INTERACTION" />
+            android:permission="android.permission.BIND_VOICE_INTERACTION"
+            android:foregroundServiceType="microphone" />
     </application>
 </manifest>
