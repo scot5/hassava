@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # Deploy the debug build of the app to a device.
 #
-# Usage: ./deploy.sh <target>[:wear]
+# Usage: ./deploy.sh <target>[:wear|:android]
 #
 # Targets come from deploy-devices.yaml (gitignored, kept local): a list of
-# entries with name and serial keys. Add a device by adding an entry there;
-# no script change needed. If the file is missing, the script creates it with
-# commented examples. Run without arguments to list the known targets.
-# Append :wear to a target name to deploy the watch app (apps/wear/) instead
-# of the phone app (apps/android/).
+# entries with name and serial keys, plus an optional "app: wear" key that
+# makes the entry deploy the watch app (apps/wear/) by default instead of
+# the phone app (apps/android/). Add a device by adding an entry there;
+# no script change needed. If the file is missing, the script creates it
+# with commented examples. Run without arguments to list the known targets.
+# The :wear and :android suffixes override the entry's default app for one
+# run.
 #
 # Needs a full JDK (with jlink) for Gradle: set JAVA_HOME, or the script
 # picks the first JDK under ~/.jdks. The Android SDK comes from
@@ -26,9 +28,14 @@ config="deploy-devices.yaml"
 # as more entries. Then run: ./deploy.sh <name>
 #
 # The serial is the adb device id ("adb devices" lists it).
+# The optional "app: wear" key makes the entry deploy the watch app
+# (apps/wear/) by default instead of the phone app (apps/android/).
 
 # - name: tablet
 #   serial: ABC123DEF45
+# - name: watch
+#   serial: adb-XXXXXX-XXXXXX._adb-tls-connect._tcp
+#   app: wear
 # - name: phone
 #   serial: XYZ987UVW65
 YAML
@@ -36,50 +43,68 @@ YAML
   exit 1
 }
 
-# Read the config: emit "name<TAB>serial" for each entry. Entries look like
+# Read the config: emit "name<TAB>serial<TAB>app" for each entry, where app
+# is "android" unless the entry has "app: wear". Entries look like
 #   - name: tablet
 #     serial: ABC123DEF45
+#   - name: watch
+#     serial: adb-XXXXXX-XXXXXX._adb-tls-connect._tcp
+#     app: wear
 devices=$(awk '
   /^[[:space:]]*-[[:space:]]*name:/ {
+    if (name != "") print name "\t" serial "\t" app
     name = $0; sub(/^[^:]*:[[:space:]]*/, "", name); gsub(/["\x27]/, "", name)
+    serial = ""; app = "android"
   }
   /^[[:space:]]*serial:/ && name != "" {
     serial = $0; sub(/^[^:]*:[[:space:]]*/, "", serial); gsub(/["\x27[:space:]]/, "", serial)
-    print name "\t" serial; name = ""
   }
+  /^[[:space:]]*app:/ && name != "" {
+    app = $0; sub(/^[^:]*:[[:space:]]*/, "", app); gsub(/["\x27[:space:]]/, "", app)
+  }
+  END { if (name != "") print name "\t" serial "\t" app }
 ' "$config")
 
 [[ -n "$devices" ]] || { echo "no devices set up in $config: add your device there, then run this again" >&2; exit 1; }
 
 list_targets() {
   echo "known targets (from $config):" >&2
-  printf '%s\n' "$devices" | cut -f1 | sed 's/^/  /' >&2
+  printf '%s\n' "$devices" | awk -F '\t' \
+    '{ printf "  %s (deploys the %s app)\n", $1, ($3 == "wear" ? "watch" : "phone") }' >&2
 }
 
 target="${1:-}"
 if [[ -z "$target" ]]; then
-  echo "usage: $0 <target>[:wear]" >&2
+  echo "usage: $0 <target>[:wear|:android]" >&2
   list_targets
-  echo "  append :wear to a target name to deploy the watch app instead" >&2
+  echo "  the suffixes override the entry's default app for one run" >&2
   exit 2
 fi
 
-# Target format: <name> for the phone app, <name>:wear for the watch app.
-module=":apps:android"
-apk_path="apps/android/build/outputs/apk/debug/android-debug.apk"
+# Resolution: an explicit :wear/:android suffix wins; otherwise the entry's
+# optional "app: wear" key decides, defaulting to the phone app.
 lookup_target="$target"
-if [[ "$target" == *":wear" ]]; then
-  lookup_target="${target%:wear}"
-  module=":apps:wear"
-  apk_path="apps/wear/build/outputs/apk/debug/wear-debug.apk"
-fi
+app_override=""
+case "$target" in
+  *:wear)    lookup_target="${target%:wear}";    app_override="wear" ;;
+  *:android) lookup_target="${target%:android}"; app_override="android" ;;
+esac
 
-serial=$(printf '%s\n' "$devices" | awk -F '\t' -v t="$lookup_target" '$1 == t { print $2 }')
-[[ -n "$serial" ]] || {
+row=$(printf '%s\n' "$devices" | awk -F '\t' -v t="$lookup_target" '$1 == t { print $2 "\t" $3 }')
+[[ -n "$row" ]] || {
   echo "unknown target '$lookup_target'" >&2
   list_targets
   exit 2
 }
+serial=$(printf '%s\n' "$row" | cut -f1)
+app="${app_override:-$(printf '%s\n' "$row" | cut -f2)}"
+
+module=":apps:android"
+apk_path="apps/android/build/outputs/apk/debug/android-debug.apk"
+if [[ "$app" == "wear" ]]; then
+  module=":apps:wear"
+  apk_path="apps/wear/build/outputs/apk/debug/wear-debug.apk"
+fi
 
 # --- Android SDK / adb -------------------------------------------------------
 if [[ -z "${ANDROID_HOME:-}" ]]; then
