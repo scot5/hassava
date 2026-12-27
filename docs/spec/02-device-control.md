@@ -76,6 +76,17 @@ Registration and commands run over the client's own HA WebSocket connection, thr
 
 **Volume (milestone 3).** The command is `volume.set` with `arguments.volume` a float from 0.0 to 1.0 of the stream maximum. Android sets the music stream (`AudioManager.STREAM_MUSIC`), the stream the app plays its replies on. HA exposes the volume as a `number` entity (0 to 1, step 0.01, slider) on the client's device; moving the slider sends the command and waits for the result, so the entity state only changes when the client confirms it.
 
+**Background agent messages** (decided 2026-12-27, spec 07). Both events use the existing `hassava/subscribe_commands` subscription. Current clients ignore event types other than `command`, so an older client is unaffected.
+
+- **Pending** — integration to client, when a background request starts:
+  `{"type": "background_pending", "request_id": "<uuid>", "query": "<question>", "agent_name": "<spoken name>"}`
+- **Answer** — integration to client, when the request finishes, and again on each subscribe until acknowledged:
+  `{"type": "background_answer", "request_id": "<uuid>", "query": "<question>", "agent_name": "<spoken name>", "status": "success" | "failed", "text": "<answer or short reason>", "tts_url": "<optional stream URL>", "age_seconds": <seconds since finished>}`
+- **Acknowledge** — client to HA, once the answer is in its UI state:
+  `{"id": K, "type": "hassava/background_ack", "request_id": "<uuid>"}`. The integration then deletes the answer; unknown IDs are ignored. The command schema must declare its own `type` literal.
+
+On subscribe, the integration sends the result message **first** and stored answers after it (`subscribeWithRetry` treats an event before the result as a lost acknowledgement), and also resends `background_pending` for requests still running. Clients drop a repeated `request_id` they have already shown, and acknowledge it again. See `07-background-agent.md` for the full design.
+
 **The integration** is a standard custom component with a config flow (a single entry, no credentials). Install: copy `ha-integration/custom_components/hassava` into HA's `config/custom_components/`, restart HA, then add "hassava" under Settings → Devices & services. Developed against HA 2026.12.3, whose validation engine is `probatio`; the integration falls back to `voluptuous` on older HA versions. On HA 2026.12 each command schema must declare its own `type` key as a literal — undeclared keys are rejected ("not a valid option at 'type'"), which cost a debug cycle against a real HA on 2026-12-25.
 
 ## Message format

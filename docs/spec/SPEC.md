@@ -17,6 +17,7 @@ A voice assistant client for Home Assistant (HA). HA stays the brain: it runs sp
 | `04-satellite-display.md` | ESP microphone paired with a Nest Hub |
 | `05-one-off-automations.md` | One-off automations created by voice (designed, after milestone 4) |
 | `06-chat-ui.md` | Chat UI: session-only thread, typed input, clear (phone and tablet) |
+| `07-background-agent.md` | Background agent: slow questions answered as a second message |
 
 ## Architecture
 
@@ -106,7 +107,7 @@ docs/spec/        these specs
 
 ## Milestones
 
-Finish each one before starting the next, unless an owner decision records an exception (for example milestone 6 pulled ahead of milestone 5 on 2026-12-27, issue #46).
+Finish each one before starting the next, unless an owner decision records an exception (for example milestone 6 pulled ahead of milestone 5 on 2026-12-27, issue #46; the background agent of `07-background-agent.md` pulled ahead of milestone 5 on 2026-12-27).
 
 0. **Watch feasibility.** Throwaway probe app on the real watch, see `00-watch-feasibility.md`. The overnight and battery tests can run alongside milestone 1.
 1. **Text loop.** The core connects to HA, sends typed text and prints the reply. Command-line test client.
