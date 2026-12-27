@@ -126,6 +126,16 @@ class RaiseSessionController(
         endLocked()
     }
 
+    /**
+     * The microphone capture failed (reported by [RaiseAudioInput]). While
+     * CAPTURING the session aborts — nothing was sent. While RUN_ACTIVE the
+     * closed audio channel ends the speech and the run completes with what
+     * was captured, so nothing extra happens here.
+     */
+    fun onMicError() = synchronized(lock) {
+        if (state == State.CAPTURING) abortLocked()
+    }
+
     private fun onChunk(chunk: ByteArray) = synchronized(lock) {
         if (state == State.IDLE) return@synchronized
         when (vad?.process(chunk)) {

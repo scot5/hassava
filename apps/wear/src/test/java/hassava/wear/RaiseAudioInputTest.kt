@@ -5,6 +5,7 @@ package hassava.wear
 import hassava.core.AudioInput
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
@@ -112,5 +113,24 @@ class RaiseAudioInputTest {
         val collected = mutableListOf<List<Byte>>()
         input.start().collect { collected.add(it.toList()) }
         assertEquals(listOf(listOf<Byte>(1), listOf<Byte>(2)), collected)
+    }
+
+    @Test
+    fun captureFailureReportsTheErrorAndClosesTheChannel() = runTest {
+        val delegate = object : AudioInput {
+            override fun start(): Flow<ByteArray> = flow { throw IllegalStateException("recorder failed") }
+            override fun stop() {}
+        }
+        val errors = mutableListOf<Throwable>()
+        val input = RaiseAudioInput(delegate, backgroundScope, {}, onError = { errors.add(it) })
+        input.open()
+        runCurrent()
+
+        assertEquals(1, errors.size)
+        assertEquals("recorder failed", errors[0].message)
+        // The closed channel completes any collector immediately.
+        val collected = mutableListOf<List<Byte>>()
+        input.start().collect { collected.add(it.toList()) }
+        assertEquals(emptyList(), collected)
     }
 }

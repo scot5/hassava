@@ -210,4 +210,31 @@ class RaiseSessionControllerTest {
         assertEquals(callsAfterAbort, actions.calls.size)
         assertEquals(RaiseSessionController.State.IDLE, c.state)
     }
+
+    @Test
+    fun micErrorWhileCapturingAbortsTheSession() {
+        val actions = FakeRaiseActions()
+        val c = controller(actions)
+        c.onRaise()
+        c.onMicError()
+        assertEquals(RaiseSessionController.State.IDLE, c.state)
+        assertEquals(
+            listOf("lightScreen", "acquire", "openMic", "closeMic", "release", "releaseScreen"),
+            actions.calls,
+        )
+    }
+
+    @Test
+    fun micErrorDuringARunLetsTheRunFinish() {
+        val actions = FakeRaiseActions()
+        val c = controller(actions, probabilities = listOf(0.9f))
+        c.onRaise()
+        actions.chunkListener?.invoke(chunk())
+        // The closed audio channel ends the speech; the run completes on its
+        // own and ends the session through onRunFinished.
+        c.onMicError()
+        assertEquals(RaiseSessionController.State.RUN_ACTIVE, c.state)
+        actions.runFinished?.invoke()
+        assertEquals(RaiseSessionController.State.IDLE, c.state)
+    }
 }

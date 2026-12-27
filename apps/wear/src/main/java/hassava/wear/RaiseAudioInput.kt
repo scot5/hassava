@@ -1,6 +1,7 @@
 package hassava.wear
 
 import hassava.core.AudioInput
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -31,12 +32,18 @@ import kotlinx.coroutines.launch
  * [stop] is idempotent and safe before [open] or before [start]: a stop
  * before the core collects still delivers the buffered chunks and then
  * completes the flow, so the core sends the end-of-speech byte after them.
+ *
+ * A failure inside the capture (microphone permission lost, AudioRecord
+ * error) is reported through [onError] instead of propagating as an
+ * uncaught exception that would kill the process; the channel then closes,
+ * so a run waiting for audio sees the end of speech.
  */
 class RaiseAudioInput(
     private val delegate: AudioInput,
     private val scope: CoroutineScope,
     private val onChunk: (ByteArray) -> Unit,
     maxBufferedChunks: Int = 300,
+    private val onError: (Throwable) -> Unit = {},
 ) : AudioInput {
 
     private val chunks = Channel<ByteArray>(maxBufferedChunks)
@@ -63,6 +70,11 @@ class RaiseAudioInput(
                         return@collect
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Report, don't crash: the session ends gracefully.
+                onError(e)
             } finally {
                 chunks.close()
             }

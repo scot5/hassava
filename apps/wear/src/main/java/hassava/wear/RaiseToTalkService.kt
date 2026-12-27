@@ -26,6 +26,7 @@ import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import hassava.core.AssistStatus
@@ -123,14 +124,20 @@ class RaiseToTalkService : Service(), RaiseSessionActions {
     private var runJob: Job? = null
     private val raiseOwner = Any()
 
+    /** Logcat diagnostics for the raise path (device debugging only). */
+    private fun log(message: String) {
+        Log.d(LOG_TAG, message)
+    }
+
     override fun onCreate() {
         super.onCreate()
+        log("service create")
         settings = RaiseToTalkSettings(this)
         connection = WearHaConnections.process(this, WearSecureStore(this))
         vibrator = systemVibrator()
         createNotificationChannel()
         controller = RaiseSessionController(
-            gateState = { currentGateState() },
+            gateState = { currentGateState().also { log("gates: $it") } },
             actions = this,
             vadFactory = { RaiseVad(detector()) },
         )
@@ -138,6 +145,7 @@ class RaiseToTalkService : Service(), RaiseSessionActions {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        log("startCommand: enabled=${settings.isEnabled()}")
         if (!settings.isEnabled()) {
             stopSelf()
             return START_NOT_STICKY
@@ -148,6 +156,7 @@ class RaiseToTalkService : Service(), RaiseSessionActions {
             // the feature cannot tell speech from silence.
             val model = runCatching { SileroVadDetector(this) }.getOrNull()
             if (model == null) {
+                log("VAD model failed to load; switching off")
                 settings.setEnabled(false)
                 stopSelf()
                 return START_NOT_STICKY
@@ -158,6 +167,7 @@ class RaiseToTalkService : Service(), RaiseSessionActions {
                 buildNotification(),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
             )
+            log("foreground service started")
             registerTiltSensor()
             registerOffBodySensor()
             registerBatteryReceiver()
@@ -168,6 +178,7 @@ class RaiseToTalkService : Service(), RaiseSessionActions {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        log("service destroy")
         ActiveRaiseSession.controller = null
         controller.cancelSession()
         tiltListener?.let { sensorManager?.unregisterListener(it) }
@@ -232,14 +243,17 @@ class RaiseToTalkService : Service(), RaiseSessionActions {
         val sensor = sm.getDefaultSensor(TILT_SENSOR_TYPE, true)
         if (sensor == null) {
             // No wake-up tilt sensor: raise to talk cannot work here.
+            log("no wake-up tilt sensor; switching off")
             settings.setEnabled(false)
             stopSelf()
             return
         }
+        log("tilt sensor registered: ${sensor.name}")
         val listener = object : SensorEventListener {
             override fun onSensorChanged(event: SensorEvent) {
                 // Observed on the Pixel Watch 5 (spec 00 B1): values[0] == 1
                 // is the raise; any other value is the wrist going down.
+                log("tilt event: value=${event.values[0]}")
                 if (event.values[0] == 1f) controller.onRaise() else controller.onWristDrop()
             }
 
@@ -255,9 +269,11 @@ class RaiseToTalkService : Service(), RaiseSessionActions {
         // (1.0 on-body, 0.0 off-body) is documented but unverified on this
         // watch — spec 00 B6, tracked in issue #50.
         val sensor = sm.getDefaultSensor(Sensor.TYPE_LOW_LATENCY_OFFBODY_DETECT) ?: return
+        log("off-body sensor registered")
         val listener = object : SensorEventListener {
             override fun onSensorChanged(event: SensorEvent) {
                 onWrist = event.values[0] == 1f
+                log("off-body event: onWrist=$onWrist")
             }
 
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
@@ -269,6 +285,7 @@ class RaiseToTalkService : Service(), RaiseSessionActions {
     private fun registerBatteryReceiver() {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
+                log("battery changed")
                 controller.onBatteryChanged()
             }
         }
@@ -285,6 +302,7 @@ class RaiseToTalkService : Service(), RaiseSessionActions {
 
     @Suppress("DEPRECATION")
     override fun lightScreen() {
+        log("lightScreen")
         if (wakeLock?.isHeld == true) return
         val pm = getSystemService(PowerManager::class.java) ?: return
         // Spec 00 B1: with Tilt to wake off the app lights the screen
@@ -299,37 +317,52 @@ class RaiseToTalkService : Service(), RaiseSessionActions {
     }
 
     override fun releaseScreen() {
+        log("releaseScreen")
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
     }
 
     override fun vibrate() {
+        log("vibrate (speech started)")
         vibrator?.vibrate(
             VibrationEffect.createOneShot(VIBRATE_MS, VibrationEffect.DEFAULT_AMPLITUDE),
         )
     }
 
     override fun openMic(onChunk: (ByteArray) -> Unit): AudioInput {
-        val input = RaiseAudioInput(WearAudioInput(this), captureScope, onChunk)
+        log("openMic")
+        val input = RaiseAudioInput(
+            WearAudioInput(this),
+            captureScope,
+            onChunk,
+            onError = { e ->
+                log("capture failed: ${e.javaClass.simpleName}: ${e.message}")
+                controller.onMicError()
+            },
+        )
         input.open()
         currentInput = input
         return input
     }
 
     override fun closeMic(input: AudioInput) {
+        log("closeMic")
         input.stop()
         if (currentInput === input) currentInput = null
     }
 
     override fun acquireConnection() {
+        log("acquireConnection")
         connection.acquire()
     }
 
     override fun releaseConnection() {
+        log("releaseConnection")
         connection.release()
     }
 
     override fun startRun(input: AudioInput, onFinished: () -> Unit) {
+        log("startRun: waiting for client")
         runJob?.cancel()
         runJob = scope.launch {
             try {
@@ -339,12 +372,18 @@ class RaiseToTalkService : Service(), RaiseSessionActions {
                 // far stays buffered in the input.
                 val client = withTimeoutOrNull(CONNECT_TIMEOUT_MS) {
                     connection.client.first { it != null }
-                } ?: return@launch
+                }
+                if (client == null) {
+                    log("startRun: no client within timeout")
+                    return@launch
+                }
+                log("startRun: client ready, running")
                 // A session bounded in time: an unreachable HA must not
                 // keep the raise session open forever.
                 withTimeoutOrNull(SESSION_TIMEOUT_MS) {
                     client.runVoice(input, WearAudioOutput(), owner = raiseOwner).collect { }
                 }
+                log("startRun: run collection ended")
                 client.cancelActiveRun(raiseOwner)
             } finally {
                 onFinished()
@@ -353,12 +392,14 @@ class RaiseToTalkService : Service(), RaiseSessionActions {
     }
 
     override fun cancelRun() {
+        log("cancelRun")
         runJob?.cancel()
         runJob = null
         connection.currentClient()?.cancelActiveRun(raiseOwner)
     }
 
     override fun switchItselfOff() {
+        log("switchItselfOff (battery cutoff)")
         settings.setEnabled(false)
         stopSelf()
     }
@@ -404,6 +445,8 @@ class RaiseToTalkService : Service(), RaiseSessionActions {
     }
 
     private companion object {
+        /** Logcat tag for the raise-path diagnostics. */
+        const val LOG_TAG = "hassava-raise"
         /** The hidden TYPE_WRIST_TILT_GESTURE (spec 00 B1). */
         const val TILT_SENSOR_TYPE = 26
         const val NOTIFICATION_ID = 49
