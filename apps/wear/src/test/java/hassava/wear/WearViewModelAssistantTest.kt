@@ -175,9 +175,104 @@ class WearViewModelAssistantTest {
         runCurrent()
     }
 
+    @Test
+    fun toggleStartsThenStopsListening() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val factory = FakeTransportFactory()
+            val store = FakeStore()
+            val connectionScope = CoroutineScope(
+                SupervisorJob() + StandardTestDispatcher(testScheduler),
+            )
+            val connection = WearHaConnection(
+                store = store,
+                transportFactory = { factory },
+                clientInfoProvider = { null },
+                scope = connectionScope,
+            )
+            // Keep a reference to the audio input so the test can verify
+            // that the second toggle called stop() on it.
+            val audioInput = OpenAudioInput()
+            val vm = WearViewModel(
+                store = store,
+                connection = connection,
+                audioInputFactory = { audioInput },
+                audioOutputFactory = { FakeAudioOutput() },
+                micPermissionGranted = { true },
+            )
+            store.putAll(mapOf(ProfileKeys.URL to "http://ha.local:8123", ProfileKeys.TOKEN to "TOKEN"))
+            vm.onScreenStart()
+            runCurrent()
+            val transport = factory.transports.last()
+            transport.serverSends("""{"type":"auth_required","ha_version":"2026.1.0"}""")
+            runCurrent()
+            transport.serverSends("""{"type":"auth_ok","ha_version":"2026.1.0"}""")
+            runCurrent()
+            assertEquals(AssistStatus.IDLE, vm.uiState.value.status)
+
+            // First tap: starts listening (issue #48, tap-to-toggle).
+            vm.toggleTalking()
+            runCurrent()
+            awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+            awaitUntil { vm.uiState.value.status == AssistStatus.LISTENING }
+            assertFalse(audioInput.stopped)
+
+            // Second tap: stops the audio input, sending the speech.
+            vm.toggleTalking()
+            runCurrent()
+            assertTrue(audioInput.stopped)
+            vm.cancel()
+            runCurrent()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun toggleWhileSpeakingInterruptsReply() =
+        runWearTest(audioInputFactory = { OpenAudioInput() }) { factory, vm, store ->
+            val transport = connect(store, vm, factory)
+
+            // Get to SPEAKING state.
+            assertTrue(vm.startTalking())
+            runCurrent()
+            awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+            val id = runCommandId(transport)
+            transport.serverSends("""{"id":$id,"type":"result","success":true,"result":null}""")
+            transport.serverSends(
+                """{"id":$id,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv"},"timestamp":"t"}}""",
+            )
+            transport.serverSends(
+                """{"id":$id,"type":"event","event":{"type":"stt-start","data":{"engine":"stt.x"},"timestamp":"t"}}""",
+            )
+            runCurrent()
+            // Stop the audio input so the run can proceed to the reply.
+            vm.stopTalking()
+            runCurrent()
+            transport.serverSends(
+                """{"id":$id,"type":"event","event":{"type":"stt-end","data":{"stt_output":{"text":"What time is it"}},"timestamp":"t"}}""",
+            )
+            transport.serverSends(
+                """{"id":$id,"type":"event","event":{"type":"intent-end","data":{"intent_output":{"response":{"speech":{"plain":{"speech":"It is noon"}}},"conversation_id":"conv","continue_conversation":false}},"timestamp":"t"}}""",
+            )
+            transport.serverSends(
+                """{"id":$id,"type":"event","event":{"type":"tts-end","data":{"tts_output":{"url":"/api/tts_proxy/reply.mp3","mime_type":"audio/mpeg"}},"timestamp":"t"}}""",
+            )
+            awaitUntil { vm.uiState.value.status == AssistStatus.SPEAKING }
+
+            // A tap while speaking interrupts the reply and starts a new run
+            // (spec 01: starting to talk stops playback).
+            vm.toggleTalking()
+            runCurrent()
+            awaitUntil { transport.sentTexts().count { it.contains("assist_pipeline/run") } >= 2 }
+            vm.cancel()
+            runCurrent()
+        }
+
     /** Runs [block] with the ViewModel on a shared test connection. */
     private fun runWearTest(
         micPermission: () -> Boolean = { true },
+        audioInputFactory: () -> hassava.core.AudioInput = { FakeAudioInput() },
         block: suspend TestScope.(factory: FakeTransportFactory, vm: WearViewModel, store: FakeStore) -> Unit,
     ) = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
@@ -196,7 +291,7 @@ class WearViewModelAssistantTest {
             val vm = WearViewModel(
                 store = store,
                 connection = connection,
-                audioInputFactory = { FakeAudioInput() },
+                audioInputFactory = audioInputFactory,
                 audioOutputFactory = { FakeAudioOutput() },
                 micPermissionGranted = micPermission,
             )

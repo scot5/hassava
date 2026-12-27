@@ -30,12 +30,15 @@ data class WearUiState(
 )
 
 /**
- * The watch app screen (issue #46): hold-to-talk, status, transcript and
- * reply text, cancel. No chat thread and no typed input — spec 06 covers
+ * The watch app screen (issue #46): tap-to-talk toggle, status, transcript
+ * and reply text, cancel. No chat thread and no typed input — spec 06 covers
  * phone, tablet and desktop; the watch gets a separate minimal Compose UI.
  *
- * No on-device VAD in this issue: hold-to-talk ends on release; Silero VAD
- * (#37) belongs to #49 (raise to talk).
+ * Tap-to-toggle (owner decision 2026-12-27, issue #48): a tap starts
+ * listening, a second tap stops and sends the audio. Hold-to-talk felt
+ * awkward on the watch; without on-device VAD (which belongs to #49) the
+ * second tap is the end-of-speech signal. The assistant invocation (ASSIST
+ * intent) starts listening immediately — the first tap is already done.
  *
  * The HA connection is shared process-wide through [WearHaConnection].
  * The connection is bound to screen visibility, not to this ViewModel's
@@ -140,11 +143,12 @@ class WearViewModel(
     }
 
     /**
-     * The system assistant gesture invoked the app (issue #48): the ACTIVITY
+     * The system assistant gesture invoked the app (issue #48): the activity
      * was launched through the ASSIST intent (long-press of the hardware
      * button, once the user picks hassava as the device assistant). Start a
-     * voice run right away instead of waiting for the hold-to-talk button,
-     * like the phone since #35.
+     * voice run right away instead of waiting for a button tap, like the
+     * phone since #35. The user speaks and taps the button to stop and send
+     * (tap-to-toggle, owner decision 2026-12-27).
      *
      * Auto-listen is skipped when no valid HA profile is stored or the
      * microphone permission is missing. On a cold start the run starts once
@@ -197,15 +201,30 @@ class WearViewModel(
     }
 
     /**
-     * Hold-to-talk: starts a voice run and returns true when one started.
-     * [stopTalking] (button released) completes the audio flow; the run then
-     * continues to the spoken reply. Pressing while a reply plays interrupts
-     * it (spec 01); pressing while disconnected or while another run is
-     * active is refused.
+     * Tap-to-toggle (issue #48, owner decision 2026-12-27): a tap while
+     * listening stops the audio input and sends the speech; a tap in any
+     * other state starts a voice run (interrupting a playing reply, spec 01).
+     * Without on-device VAD (which belongs to #49) the second tap is the
+     * end-of-speech signal.
+     */
+    fun toggleTalking() {
+        if (connection.state.value.status == AssistStatus.LISTENING) {
+            stopTalking()
+        } else {
+            startTalking()
+        }
+    }
+
+    /**
+     * Starts a voice run and returns true when one started. [stopTalking]
+     * (the second tap) completes the audio flow; the run then continues to
+     * the spoken reply. Starting while a reply plays interrupts it
+     * (spec 01); starting while disconnected or while another run is active
+     * is refused.
      *
      * [allowInterrupt] is false for auto-listen on assistant invocation
      * (issue #48: never cuts off a playing reply) and true for an explicit
-     * button press.
+     * button tap.
      */
     fun startTalking(allowInterrupt: Boolean = true): Boolean {
         val c = connection.currentClient() ?: return false
@@ -241,7 +260,7 @@ class WearViewModel(
         return true
     }
 
-    /** Push-to-talk release: stop the audio input (spec 01). */
+    /** Second tap: stop the audio input, sending the speech (spec 01). */
     fun stopTalking() {
         currentInput?.stop()
     }

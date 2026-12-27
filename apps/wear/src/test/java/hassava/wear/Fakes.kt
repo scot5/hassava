@@ -73,6 +73,29 @@ class FakeAudioInput : AudioInput {
     }
 }
 
+/**
+ * Channel-based microphone fake that stays open until [stop] is called.
+ * Used by tests that need the LISTENING state to persist (for example the
+ * tap-to-toggle tests, where the second tap must find the status still
+ * LISTENING).
+ */
+class OpenAudioInput : AudioInput {
+    private val chunks = kotlinx.coroutines.channels.Channel<ByteArray>(
+        kotlinx.coroutines.channels.Channel.UNLIMITED,
+    )
+    var stopped = false
+
+    override fun start(): Flow<ByteArray> =
+        kotlinx.coroutines.flow.flow {
+            for (chunk in chunks) emit(chunk)
+        }
+
+    override fun stop() {
+        stopped = true
+        chunks.close()
+    }
+}
+
 class FakeAudioOutput : AudioOutput {
     override suspend fun play(url: String) {
         // No-op: tests assert on the state, not on audio playback.

@@ -4,32 +4,20 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -40,10 +28,15 @@ import androidx.wear.compose.material.Text
 import hassava.core.AssistStatus
 
 /**
- * The watch app UI (issue #46): one minimal screen — hold-to-talk button,
- * status, transcript and reply text, cancel. No chat thread (spec 06 covers
- * phone, tablet and desktop; SPEC.md decides a separate Compose UI for
- * Wear OS).
+ * The watch app UI (issue #46): one minimal screen — tap-to-talk toggle
+ * button, status, transcript and reply text, cancel. No chat thread
+ * (spec 06 covers phone, tablet and desktop; SPEC.md decides a separate
+ * Compose UI for Wear OS).
+ *
+ * Tap-to-toggle (issue #48, owner decision 2026-12-27): a tap starts
+ * listening, a second tap stops and sends. Hold-to-talk felt awkward on
+ * the watch. Without on-device VAD (which belongs to #49) the second tap
+ * is the end-of-speech signal.
  */
 @Composable
 fun WearApp(viewModel: WearViewModel) {
@@ -83,7 +76,8 @@ private fun TalkScreen(state: WearUiState, viewModel: WearViewModel) {
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { }
-    val busy = state.status == AssistStatus.LISTENING ||
+    val listening = state.status == AssistStatus.LISTENING
+    val busy = listening ||
         state.status == AssistStatus.PROCESSING ||
         state.status == AssistStatus.SPEAKING
 
@@ -116,7 +110,7 @@ private fun TalkScreen(state: WearUiState, viewModel: WearViewModel) {
             state.status == AssistStatus.SPEAKING -> "Speaking…"
             state.status == AssistStatus.ERROR -> "Error"
             state.status == AssistStatus.DISCONNECTED -> "Disconnected"
-            else -> "Hold to talk"
+            else -> "Tap to talk"
         }
         Text(
             text = statusLabel,
@@ -159,24 +153,34 @@ private fun TalkScreen(state: WearUiState, viewModel: WearViewModel) {
             )
         }
 
-        // Hold-to-talk button
-        HoldToTalkButton(
-            label = if (busy) "Release to send" else "Hold to talk",
-            onPress = {
+        // Tap-to-toggle talk button (issue #48, owner decision 2026-12-27):
+        // a tap starts listening, a second tap stops and sends. Replaces the
+        // hold-to-talk button of issue #46 — holding felt awkward on the
+        // watch. Without on-device VAD (#49) the second tap is the
+        // end-of-speech signal.
+        val talkLabel = when {
+            listening -> "Listening… (tap to stop)"
+            state.status == AssistStatus.SPEAKING -> "Tap to interrupt"
+            busy -> "Processing…"
+            else -> "Tap to talk"
+        }
+        Button(
+            onClick = {
                 if (ContextCompat.checkSelfPermission(
                         context,
                         Manifest.permission.RECORD_AUDIO,
                     ) == PackageManager.PERMISSION_GRANTED
                 ) {
-                    viewModel.startTalking()
+                    viewModel.toggleTalking()
                 } else {
                     permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                    false
                 }
             },
-            onRelease = viewModel::stopTalking,
             modifier = Modifier.fillMaxWidth(),
-        )
+            enabled = !busy || listening || state.status == AssistStatus.SPEAKING,
+        ) {
+            Text(talkLabel)
+        }
 
         // Cancel button (visible while a run is active)
         if (busy || state.waitingForConnection) {
@@ -188,58 +192,5 @@ private fun TalkScreen(state: WearUiState, viewModel: WearViewModel) {
                 Text("Cancel")
             }
         }
-    }
-}
-
-/**
- * A hold-to-talk button for Wear OS (issue #46). Finger down starts a voice
- * run; finger up stops the audio input (push-to-talk, no VAD in this issue).
- * No tap-mode: hold-to-talk ends on release; Silero VAD (#37) belongs to #49.
- *
- * Built on a plain [Box], not a Wear Compose [Button]: the Button's internal
- * clickable consumes the pointer-down in the Main pass before an outer
- * pointerInput sees it, so [awaitFirstDown] (which waits for an unconsumed
- * down) never returns and the press is dead — found on the Pixel Watch 5,
- * where the button rendered but no press ever reached the app. The phone
- * app's HoldToTalkButton uses the same Box pattern for this reason. The
- * Cancel button keeps using a Wear [Button]: its own onClick works fine.
- */
-@Composable
-private fun HoldToTalkButton(
-    label: String,
-    onPress: () -> Boolean,
-    onRelease: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val pressState by rememberUpdatedState(onPress)
-    val releaseState by rememberUpdatedState(onRelease)
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(64.dp)
-            .background(MaterialTheme.colors.primary, RoundedCornerShape(32.dp))
-            .semantics {
-                role = Role.Button
-                contentDescription = label
-            }
-            .pointerInput(Unit) {
-                awaitEachGesture {
-                    awaitFirstDown()
-                    val started = pressState()
-                    if (!started) return@awaitEachGesture
-                    try {
-                        waitForUpOrCancellation()
-                    } finally {
-                        releaseState()
-                    }
-                }
-            },
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            color = MaterialTheme.colors.onPrimary,
-            style = MaterialTheme.typography.title3,
-        )
     }
 }

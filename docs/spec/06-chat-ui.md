@@ -231,7 +231,15 @@ app, pulled ahead of milestone 5). Area: `watch`.
   microphone permission is missing. On a cold start the run starts once the
   shared connection leaves DISCONNECTED. While any run is active or a reply
   plays, auto-listen refuses (spec 01: one run at a time); an explicit
-  button press still interrupts a playing reply.
+  button tap still interrupts a playing reply.
+- **Tap-to-toggle, not hold-to-talk** (owner decision 2026-12-27, issue
+  #48). The watch's talk button is a toggle: a tap starts listening, a
+  second tap stops and sends the audio. Hold-to-talk (the original issue
+  #46 design) felt awkward on the watch. Without on-device VAD (which
+  belongs to issue #49) the second tap is the end-of-speech signal. When
+  the assistant invocation starts listening, the first tap is already done
+  — the user speaks and taps to stop. A tap while a reply plays interrupts
+  it (spec 01).
 - **Same screen, same ViewModel.** There is no separate assistant session or
   ViewModel on the watch — the ASSIST intent opens the same `MainActivity`
   and `WearViewModel` as a normal app launch. The hold-to-talk button,
