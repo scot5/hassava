@@ -226,8 +226,8 @@ class HaClient(
     ): Flow<PipelineEvent> = channelFlow {
         // Capture starts now, before the connection wait: chunks buffer in
         // [audioChunks] until launchAudioJob drains them after stt-start.
-        // [audioFailure] completes when the input fails with an HaException,
-        // so a failure during the connection wait can fail the run fast.
+        // [audioFailure] completes when the input fails, so a failure during
+        // the connection wait can fail the run fast.
         // The buffer is bounded like the watch's raise buffer
         // (RaiseAudioInput): when it fills with no drainer — the connection
         // is down and the user keeps talking — capture aborts gracefully
@@ -260,10 +260,10 @@ class HaClient(
      * Captures the microphone into [audioChunks] until the input's flow ends
      * (issue #67). A full buffer with no drainer — the connection is down and
      * the user keeps talking — stops the input and closes the channel, so
-     * capture aborts gracefully instead of growing memory without bound. An
-     * [HaException] also completes [audioFailure], so a failure during the
-     * connection wait can fail the run fast; any other failure closes the
-     * channel with its cause.
+     * capture aborts gracefully instead of growing memory without bound. Any
+     * failure also completes [audioFailure], so a failure during the
+     * connection wait can fail the run fast: an [HaException] keeps its own
+     * error, any other exception maps to the audio-input pipeline failure.
      */
     private fun CoroutineScope.launchCaptureJob(
         audioInput: AudioInput,
@@ -285,6 +285,12 @@ class HaClient(
             audioFailure.complete(e.error)
             audioChunks.close(e)
         } catch (e: Exception) {
+            // An ordinary recorder failure (for example AudioRecord.read
+            // returning a negative value) must also wake a run that still
+            // waits for the connection, exactly like an HaException does
+            // (issue #67 review): without this the run would stay pending
+            // and register on recovery for a capture that already failed.
+            audioFailure.complete(HaError.PipelineFailure("audio-input", e.message ?: "Audio input failed"))
             audioChunks.close(e)
         }
     }

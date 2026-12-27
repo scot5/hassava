@@ -384,6 +384,23 @@ class HaClientTest {
     }
 
     @Test
+    fun ordinaryCaptureFailureWhileConnectionWaitsSurfacesErrorWithoutRegistering() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport) = connectClient(factory)
+        transport.close()
+        runCurrent() // the drop is processed; the loop is in its backoff delay
+        val events = mutableListOf<PipelineEvent>()
+        val job = launch { client.runVoice(FailingAudioInput(), FakeAudioOutput()).toList(events) }
+        job.join()
+        // An ordinary recorder exception (not an HaException) while the run
+        // waits for the connection also fails the run fast, without
+        // registering (issue #67 review): the waiter must not stay pending
+        // for a capture that already failed.
+        assertTrue(events.any { it is PipelineEvent.Failed && it.code == "audio-input" })
+        assertTrue(factory.transports.all { t -> t.sentTexts().none { it.contains("assist_pipeline/run") } })
+    }
+
+    @Test
     fun eventForCancelledRunIsIgnored() = runTest {
         val factory = FakeTransportFactory()
         val (client, transport) = connectClient(factory)
