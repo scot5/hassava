@@ -5,14 +5,20 @@ package hassava.app
 import hassava.core.AudioInput
 import hassava.core.HaError
 import hassava.core.HaException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -328,6 +334,54 @@ class VadAudioInputTest {
 
         val exception = error.await()
         assertEquals(HaError.NoSpeechDetected, exception.error)
+        assertTrue(detector.closed, "detector is closed on error")
+    }
+
+    @Test
+    fun completionCheckObservesStopWhileDelegateStopIsBlocked() = runBlocking {
+        // PR #68 review follow-up: force the interleaving single-threaded
+        // tests cannot express — the collector runs the completion check
+        // while delegate.stop() is still blocked. The external-stop flag is
+        // written before delegating, so the check must observe it and surface
+        // NoSpeechDetected (issue #38). With the flag written after
+        // delegate.stop() returns, the check would miss it and complete
+        // silently. Latches force the ordering; timeouts only guard hangs.
+        val flowStarted = CountDownLatch(1)
+        val stopEntered = CountDownLatch(1)
+        val releaseStop = CountDownLatch(1)
+        val delegate = object : AudioInput {
+            private val stopped = CompletableDeferred<Unit>()
+
+            override fun start(): Flow<ByteArray> = flow {
+                flowStarted.countDown()
+                stopped.await()
+            }
+
+            override fun stop() {
+                stopped.complete(Unit) // the collector can now run the check
+                stopEntered.countDown()
+                releaseStop.await(5, TimeUnit.SECONDS) // stop() stays blocked
+            }
+        }
+        val detector = FakeVadDetector(List(10) { 0.1f })
+        val input = VadAudioInput(delegate, detector)
+        val outcome = CompletableDeferred<Throwable?>()
+        val collector = launch(Dispatchers.Default) {
+            outcome.complete(runCatching { input.start().collect { } }.exceptionOrNull())
+        }
+        check(flowStarted.await(5, TimeUnit.SECONDS)) { "delegate flow did not start" }
+        val stopper = launch(Dispatchers.Default) { input.stop() }
+        check(stopEntered.await(5, TimeUnit.SECONDS)) { "stop() did not reach the delegate" }
+        // The collector runs the completion check now, while stop() is still
+        // blocked inside the delegate.
+        val thrown = withTimeout(5_000) { outcome.await() }
+        releaseStop.countDown()
+        stopper.join()
+        collector.join()
+        assertTrue(
+            thrown is HaException && thrown.error == HaError.NoSpeechDetected,
+            "expected NoSpeechDetected while stop() is blocked, got $thrown",
+        )
         assertTrue(detector.closed, "detector is closed on error")
     }
 
