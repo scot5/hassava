@@ -37,9 +37,12 @@ data class WearUiState(
  * (#37) belongs to #49 (raise to talk).
  *
  * The HA connection is shared process-wide through [WearHaConnection].
- * Every platform feature sits behind a core interface and is injected, so
- * the ViewModel unit tests run on the JVM with fakes; [create] is the
- * Android wiring.
+ * The connection is bound to screen visibility, not to this ViewModel's
+ * lifetime: the activity calls [onScreenStart] and [onScreenStop] from its
+ * own onStart/onStop (CodeRabbit review, PR #51; spec 01 § Connection:
+ * connect on demand while the app is visible). Every platform feature sits
+ * behind a core interface and is injected, so the ViewModel unit tests run
+ * on the JVM with fakes; [create] is the Android wiring.
  */
 class WearViewModel(
     private val store: SecureStore,
@@ -64,21 +67,7 @@ class WearViewModel(
     private var waitingRunToken: Any? = null
 
     init {
-        connection.acquire()
-        viewModelScope.launch {
-            val url = store.get(ProfileKeys.URL)
-            val token = store.get(ProfileKeys.TOKEN)
-            val hasConfig = !url.isNullOrBlank() && !token.isNullOrBlank()
-            var warning: String? = null
-            if (hasConfig && url != null && token != null) {
-                try {
-                    warning = HaConfig(url, token).insecureWarning
-                } catch (e: IllegalArgumentException) {
-                    _uiState.update { it.copy(error = e.message) }
-                }
-            }
-            _uiState.update { it.copy(hasConfig = hasConfig, warning = warning) }
-        }
+        refreshConfig()
         // Mirror the shared connection state (spec 01 § State machine).
         viewModelScope.launch {
             connection.state.collect { state ->
@@ -99,6 +88,56 @@ class WearViewModel(
                     clearWaiting()
                 }
             }
+        }
+        // A new client means the profile changed (for example a config push
+        // from the phone): refresh the UI state so the screen shows the talk
+        // controls and the current warning (CodeRabbit review, PR #51).
+        viewModelScope.launch {
+            var previous: hassava.core.HaClient? = null
+            connection.client.collect { c ->
+                if (c !== previous) {
+                    previous = c
+                    refreshConfig()
+                }
+            }
+        }
+    }
+
+    /**
+     * Called from the activity's onStart: acquires the shared connection and
+     * refreshes the config state (CodeRabbit review, PR #51: bind connection
+     * ownership to screen visibility, not ViewModel lifetime).
+     */
+    fun onScreenStart() {
+        connection.acquire()
+        refreshConfig()
+    }
+
+    /**
+     * Called from the activity's onStop: cancels this screen's run and
+     * releases the shared connection (spec 01 § Connection: connect on
+     * demand while the app is visible).
+     */
+    fun onScreenStop() {
+        cancel()
+        connection.release()
+    }
+
+    /** Re-reads the stored profile and updates hasConfig and warning. */
+    private fun refreshConfig() {
+        viewModelScope.launch {
+            val url = store.get(ProfileKeys.URL)
+            val token = store.get(ProfileKeys.TOKEN)
+            val hasConfig = !url.isNullOrBlank() && !token.isNullOrBlank()
+            var warning: String? = null
+            if (hasConfig && url != null && token != null) {
+                try {
+                    warning = HaConfig(url, token).insecureWarning
+                } catch (e: IllegalArgumentException) {
+                    _uiState.update { it.copy(error = e.message) }
+                }
+            }
+            _uiState.update { it.copy(hasConfig = hasConfig, warning = warning) }
         }
     }
 
@@ -127,10 +166,9 @@ class WearViewModel(
         }
         val input = audioInputFactory()
         currentInput = input
-        val conversationId = _uiState.value.let { null } // no thread; conversation starts fresh
         voiceRunJob = viewModelScope.launch {
             try {
-                c.runVoice(input, audioOutputFactory(), conversationId, owner = runOwner)
+                c.runVoice(input, audioOutputFactory(), null, owner = runOwner)
                     .collect { event -> handleRunEvent(event) }
             } catch (e: HaException) {
                 _uiState.update { it.copy(error = e.error.toString()) }
@@ -179,7 +217,6 @@ class WearViewModel(
 
     override fun onCleared() {
         cancel()
-        connection.release()
         super.onCleared()
     }
 

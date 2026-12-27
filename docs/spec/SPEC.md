@@ -105,7 +105,7 @@ docs/spec/        these specs
 
 ## Milestones
 
-Finish each one before starting the next.
+Finish each one before starting the next, unless an owner decision records an exception (for example milestone 6 pulled ahead of milestone 5 on 2026-12-27, issue #46).
 
 0. **Watch feasibility.** Throwaway probe app on the real watch, see `00-watch-feasibility.md`. The overnight and battery tests can run alongside milestone 1.
 1. **Text loop.** The core connects to HA, sends typed text and prints the reply. Command-line test client.

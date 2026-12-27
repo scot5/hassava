@@ -9,7 +9,9 @@ android {
     namespace = "hassava.wear"
     compileSdk { version = release(37) { minorApiLevel = 2 } }
     defaultConfig {
-        applicationId = "hassava.wear"
+        // Same applicationId as the phone app: the Wear OS Data Layer
+        // requires matching package names on both sides (issue #46).
+        applicationId = "hassava.app"
         minSdk = 30
         targetSdk = 37
         versionCode = 1

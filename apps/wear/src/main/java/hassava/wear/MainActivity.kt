@@ -25,4 +25,17 @@ class MainActivity : ComponentActivity() {
             WearApp(viewModel)
         }
     }
+
+    // The connection is bound to screen visibility, not to the ViewModel
+    // lifetime (spec 01 § Connection: connect on demand while the app is
+    // visible; CodeRabbit review, PR #51).
+    override fun onStart() {
+        super.onStart()
+        viewModel.onScreenStart()
+    }
+
+    override fun onStop() {
+        viewModel.onScreenStop()
+        super.onStop()
+    }
 }

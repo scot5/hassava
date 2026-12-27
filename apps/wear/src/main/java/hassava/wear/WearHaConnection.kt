@@ -77,7 +77,11 @@ class WearHaConnection(
     fun reconfigure(config: HaConfig) {
         scope.launch {
             stopClient()
-            startClient(config)
+            // Only start the replacement client when a screen holds the
+            // connection open (spec 01 § Connection: connect on demand while
+            // the app is visible). With no holder, the next acquire() loads
+            // the stored profile (CodeRabbit review, PR #51).
+            if (holders > 0) startClient(config)
         }
     }
 
