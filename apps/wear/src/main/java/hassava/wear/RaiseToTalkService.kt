@@ -32,6 +32,7 @@ import androidx.core.content.ContextCompat
 import hassava.core.AssistStatus
 import hassava.core.AudioInput
 import hassava.core.HaException
+import hassava.vad.SileroVadDetector
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers

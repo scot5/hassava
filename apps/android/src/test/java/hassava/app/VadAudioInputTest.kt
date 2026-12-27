@@ -5,6 +5,7 @@ package hassava.app
 import hassava.core.AudioInput
 import hassava.core.HaError
 import hassava.core.HaException
+import hassava.vad.VadDetector
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow

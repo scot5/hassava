@@ -11,6 +11,7 @@ import hassava.core.AudioInput
 import hassava.core.AudioOutput
 import hassava.core.HaConfig
 import hassava.core.SecureStore
+import hassava.vad.SileroVadDetector
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow

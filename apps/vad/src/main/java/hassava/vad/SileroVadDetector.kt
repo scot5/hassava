@@ -1,4 +1,4 @@
-package hassava.app
+package hassava.vad
 
 import android.content.Context
 import org.tensorflow.lite.Interpreter
@@ -6,17 +6,21 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Silero VAD v6 (TFLite) behind [VadDetector] (issue #37). The model takes
- * 512-sample blocks (32 ms at 16 kHz) plus a 320-float state (LSTM h and c,
- * 128 each, and the previous block's last 64 samples); it returns the speech
- * probability and the updated state. Incoming chunks are buffered into
- * 512-sample blocks; a chunk's probability is the maximum over its complete
- * blocks, so a short speech burst inside a 100 ms chunk is not missed.
+ * Silero VAD v6 (TFLite) behind [VadDetector] (issue #37, shared since
+ * issue #54). The model takes 512-sample blocks (32 ms at 16 kHz) plus a
+ * 320-float state (LSTM h and c, 128 each, and the previous block's last 64
+ * samples); it returns the speech probability and the updated state.
+ * Incoming chunks are buffered into 512-sample blocks; a chunk's probability
+ * is the maximum over its complete blocks, so a short speech burst inside a
+ * 100 ms chunk is not missed.
  *
  * Model: `silero_vad_16k.tflite` from anira-project/silero-vad (Silero VAD
- * v6.2.3, MIT licence), bundled as an app asset. Tensor order follows the
+ * v6.2.3, MIT licence), bundled as a library asset. Tensor order follows the
  * ONNX export: input 0 is audio [1,1,512], input 1 is state [1,320];
  * output 0 is probability [1,1,1], output 1 is the updated state [1,320].
+ *
+ * Whether on-device speech detection works well on the watch is spec 00
+ * row B5, still open and tracked in issue #50.
  */
 class SileroVadDetector(context: Context) : VadDetector {
 

@@ -6,6 +6,7 @@ import hassava.core.HaFrame
 import hassava.core.HaTransport
 import hassava.core.HaTransportFactory
 import hassava.core.SecureStore
+import hassava.vad.VadDetector
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
