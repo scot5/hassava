@@ -62,6 +62,9 @@ dependencies {
     implementation(libs.androidx.wear.compose.foundation)
     implementation(libs.androidx.wear.input)
     implementation(libs.play.services.wearable)
+    // On-device Silero VAD for raise to talk (issue #49), same dependency
+    // and model asset as the phone app (issue #37).
+    implementation(libs.tensorflow.lite)
 
     testImplementation(kotlin("test-junit5"))
     testImplementation(libs.kotlinx.coroutines.test)

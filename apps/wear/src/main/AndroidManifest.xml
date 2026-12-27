@@ -3,6 +3,12 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Raise to talk (issue #49): microphone foreground service, its
+         notification and the brief vibration when speech starts. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.VIBRATE" />
 
     <uses-feature android:name="android.hardware.type.watch" />
 
@@ -57,5 +63,14 @@
                     android:pathPrefix="/hassava/config" />
             </intent-filter>
         </service>
+
+        <!-- Raise to talk (issue #49): waits for the wake-up tilt sensor
+             with the screen off, opens the microphone on a raise and runs
+             the Assist pipeline. Started and stopped by the app toggle;
+             not exported, no intent filter. -->
+        <service
+            android:name=".RaiseToTalkService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
     </application>
 </manifest>

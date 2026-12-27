@@ -1,8 +1,11 @@
 package hassava.wear
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,8 +38,8 @@ import hassava.core.AssistStatus
  *
  * Tap-to-toggle (issue #48, owner decision 2026-12-27): a tap starts
  * listening, a second tap stops and sends. Hold-to-talk felt awkward on
- * the watch. Without on-device VAD (which belongs to #49) the second tap
- * is the end-of-speech signal.
+ * the watch. The second tap stays the end-of-speech signal; on-device VAD
+ * arrived with raise to talk (issue #49) but does not change tap mode.
  */
 @Composable
 fun WearApp(viewModel: WearViewModel) {
@@ -76,6 +79,19 @@ private fun TalkScreen(state: WearUiState, viewModel: WearViewModel) {
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { }
+    // Raise to talk (issue #49): enabling needs the microphone permission
+    // and, on Android 13+, the notification permission for the foreground
+    // service's notification.
+    val raisePermissionsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { granted ->
+        // An explicit microphone grant is required: all{} is true for an
+        // empty map, so a cancelled request must not enable the feature
+        // (CodeRabbit review, PR #56).
+        if (granted[Manifest.permission.RECORD_AUDIO] == true && granted.all { it.value }) {
+            viewModel.setRaiseToTalkEnabled(true)
+        }
+    }
     val listening = state.status == AssistStatus.LISTENING
     val busy = listening ||
         state.status == AssistStatus.PROCESSING ||
@@ -156,11 +172,11 @@ private fun TalkScreen(state: WearUiState, viewModel: WearViewModel) {
         // Tap-to-toggle talk button (issue #48, owner decision 2026-12-27):
         // a tap starts listening, a second tap stops and sends. Replaces the
         // hold-to-talk button of issue #46 — holding felt awkward on the
-        // watch. Without on-device VAD (#49) the second tap is the
-        // end-of-speech signal. The tap sends an explicit start or stop
-        // decided from this rendered state, so a tap meant to stop a run
-        // that already ended cannot start a new recording (CodeRabbit
-        // review, PR #52).
+        // watch. The second tap stays the end-of-speech signal; on-device
+        // VAD (issue #49) serves raise to talk, not tap mode. The tap sends
+        // an explicit start or stop decided from this rendered state, so a
+        // tap meant to stop a run that already ended cannot start a new
+        // recording (CodeRabbit review, PR #52).
         val waiting = state.waitingForConnection || state.autoListenPending
         val talkLabel = when {
             listening -> "Listening… (tap to stop)"
@@ -170,37 +186,101 @@ private fun TalkScreen(state: WearUiState, viewModel: WearViewModel) {
             else -> "Tap to talk"
         }
         Button(
-            onClick = {
-                if (ContextCompat.checkSelfPermission(
-                        context,
-                        Manifest.permission.RECORD_AUDIO,
-                    ) == PackageManager.PERMISSION_GRANTED
-                ) {
-                    if (listening) {
-                        viewModel.stopTalking()
-                    } else {
-                        viewModel.startTalking()
-                    }
-                } else {
-                    permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                }
-            },
+            onClick = { onTalkClick(context, listening, viewModel, permissionLauncher) },
             modifier = Modifier.fillMaxWidth(),
             enabled = !waiting && (!busy || listening || state.status == AssistStatus.SPEAKING),
         ) {
             Text(talkLabel)
         }
 
-        // Cancel button (visible while a run is active or an invocation
-        // waits for the connection)
-        if (busy || waiting) {
+        // Raise to talk (issue #49): off by default; raising the wrist and
+        // speaking runs a command with no button. Needs the watch setting
+        // Tilt to wake turned off (spec 00 B1).
+        RaiseToTalkSection(
+            state = state,
+            onToggle = { toggleRaiseToTalk(state, viewModel, raisePermissionsLauncher) },
+        )
+
+        // Cancel button (visible while a run is active, an invocation
+        // waits for the connection or a raise session is active)
+        if (busy || waiting || state.raiseSessionActive) {
             Button(
-                onClick = viewModel::cancel,
+                onClick = viewModel::cancelEverything,
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.secondaryButtonColors(),
             ) {
                 Text("Cancel")
             }
         }
+    }
+}
+
+/**
+ * The raise-to-talk toggle and its hint (issue #49), extracted from
+ * [TalkScreen] to keep that composable's cognitive complexity under the
+ * detekt/Sonar limit. Hidden when raise to talk is unavailable.
+ */
+@Composable
+private fun RaiseToTalkSection(state: WearUiState, onToggle: () -> Unit) {
+    if (!state.raiseToTalkAvailable) return
+    Button(
+        onClick = onToggle,
+        modifier = Modifier.fillMaxWidth(),
+        colors = if (state.raiseToTalkEnabled) {
+            ButtonDefaults.primaryButtonColors()
+        } else {
+            ButtonDefaults.secondaryButtonColors()
+        },
+    ) {
+        Text(if (state.raiseToTalkEnabled) "Raise to talk: on" else "Raise to talk: off")
+    }
+    if (state.raiseToTalkEnabled) {
+        Text(
+            text = "Keep Tilt to wake off in the watch settings.",
+            style = MaterialTheme.typography.caption2,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+/** Off turns raise to talk off; on asks for the permissions, then enables. */
+private fun toggleRaiseToTalk(
+    state: WearUiState,
+    viewModel: WearViewModel,
+    permissionLauncher: ActivityResultLauncher<Array<String>>,
+) {
+    if (state.raiseToTalkEnabled) {
+        viewModel.setRaiseToTalkEnabled(false)
+        return
+    }
+    val permissions = buildList {
+        add(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= 33) {
+            add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+    permissionLauncher.launch(permissions.toTypedArray())
+}
+
+/** A tap starts or stops talking; without the microphone permission it asks first. */
+private fun onTalkClick(
+    context: Context,
+    listening: Boolean,
+    viewModel: WearViewModel,
+    permissionLauncher: ActivityResultLauncher<String>,
+) {
+    if (ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+    ) {
+        if (listening) {
+            viewModel.stopTalking()
+        } else {
+            viewModel.startTalking()
+        }
+    } else {
+        permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
     }
 }

@@ -27,10 +27,20 @@ data class WearUiState(
     val error: String? = null,
     val warning: String? = null,
     val waitingForConnection: Boolean = false,
+    /** Raise to talk (issue #49): the toggle is shown when the control is
+     * wired; enabled mirrors the stored setting, including the automatic
+     * battery cutoff. */
+    val raiseToTalkAvailable: Boolean = false,
+    val raiseToTalkEnabled: Boolean = false,
     /** True while an assistant invocation waits for the connection before
      * auto-listening (CodeRabbit review, PR #52: the wait must be visible
      * and cancellable). */
     val autoListenPending: Boolean = false,
+    /** True while a raise-to-talk session is active (the service owns the
+     * microphone or a run): the Cancel button shows and cancels it, and
+     * the stop tap ends its capture (spec 01 § Later: raise to talk §
+     * Rules: cancelling is one tap; CodeRabbit review, PR #56). */
+    val raiseSessionActive: Boolean = false,
 )
 
 /**
@@ -40,13 +50,13 @@ data class WearUiState(
  *
  * Tap-to-toggle (owner decision 2026-12-27, issue #48): a tap starts
  * listening, a second tap stops and sends the audio. Hold-to-talk felt
- * awkward on the watch; without on-device VAD (which belongs to #49) the
- * second tap is the end-of-speech signal. The assistant invocation (ASSIST
- * intent) starts listening immediately — the first tap is already done.
- * The button sends an explicit start or stop decided from the rendered
- * state, not a toggle re-decided from the live connection state, so a tap
- * meant to stop a run that already ended cannot start a new recording
- * (CodeRabbit review, PR #52).
+ * awkward on the watch; the second tap stays the end-of-speech signal (the
+ * on-device VAD of issue #49 serves raise to talk, not tap mode). The
+ * assistant invocation (ASSIST intent) starts listening immediately — the
+ * first tap is already done. The button sends an explicit start or stop
+ * decided from the rendered state, not a toggle re-decided from the live
+ * connection state, so a tap meant to stop a run that already ended cannot
+ * start a new recording (CodeRabbit review, PR #52).
  *
  * The HA connection is shared process-wide through [WearHaConnection].
  * The connection is bound to screen visibility, not to this ViewModel's
@@ -64,6 +74,8 @@ class WearViewModel(
     /** True when the microphone permission is granted; injected so the
      * unit tests run on the JVM with fakes (issue #48). */
     private val micPermissionGranted: () -> Boolean = { true },
+    /** Raise to talk (issue #49); null in tests that do not cover it. */
+    private val raiseToTalk: RaiseToTalkControl? = null,
     /** True when the user picked hassava as the device assistant; injected
      * so the unit tests run on the JVM with fakes (CodeRabbit review,
      * PR #52: an ASSIST intent is only honoured while the app holds the
@@ -128,6 +140,24 @@ class WearViewModel(
                     previous = c
                     refreshConfig()
                 }
+            }
+        }
+        // Raise to talk (issue #49): mirror the stored setting, so the
+        // automatic battery cutoff shows up in the toggle too.
+        raiseToTalk?.let { control ->
+            _uiState.update { it.copy(raiseToTalkAvailable = true) }
+            viewModelScope.launch {
+                control.enabled.collect { on ->
+                    _uiState.update { it.copy(raiseToTalkEnabled = on) }
+                }
+            }
+        }
+        // A raise session started while the app was closed is still
+        // visible and cancellable from this screen (spec 01 § Later:
+        // raise to talk § Rules: cancelling is one tap).
+        viewModelScope.launch {
+            ActiveRaiseSession.active.collect { active ->
+                _uiState.update { it.copy(raiseSessionActive = active) }
             }
         }
     }
@@ -271,13 +301,23 @@ class WearViewModel(
         return true
     }
 
-    /** Second tap: stop the audio input, sending the speech (spec 01). */
+    /** Second tap: stop the audio input, sending the speech (spec 01).
+     * When this screen has no input of its own, a raise session owns the
+     * displayed run and the tap ends its capture so the run completes
+     * with the audio captured so far (CodeRabbit review, PR #56). */
     fun stopTalking() {
-        currentInput?.stop()
+        val input = currentInput
+        if (input != null) {
+            input.stop()
+        } else {
+            ActiveRaiseSession.stopCapture()
+        }
     }
 
     /** Cancel (spec 01): works from every active state, and withdraws a
-     * pending auto-listen (CodeRabbit review, PR #52). */
+     * pending auto-listen (CodeRabbit review, PR #52). Cancels this
+     * screen's run; a raise-to-talk session started while the app was
+     * closed keeps running (it is not this screen's run). */
     fun cancel() {
         autoListenJob?.cancel()
         autoListenJob = null
@@ -288,6 +328,23 @@ class WearViewModel(
         clearWaiting()
         _uiState.update { it.copy(autoListenPending = false) }
         connection.currentClient()?.cancelActiveRun(runOwner)
+    }
+
+    /**
+     * The Cancel button: cancels this screen's run and any active
+     * raise-to-talk session (issue #49, spec 01 § Later: raise to talk §
+     * Rules: cancelling is one tap). [onScreenStop] keeps calling [cancel]
+     * only, so closing the app does not kill a raise session.
+     */
+    fun cancelEverything() {
+        cancel()
+        ActiveRaiseSession.cancel()
+    }
+
+    /** Raise to talk toggle (issue #49). The UI asks for the microphone
+     * and notification permissions before enabling. */
+    fun setRaiseToTalkEnabled(on: Boolean) {
+        raiseToTalk?.setEnabled(on)
     }
 
     private fun handleRunEvent(event: PipelineEvent) {
@@ -329,6 +386,7 @@ class WearViewModel(
                         android.Manifest.permission.RECORD_AUDIO,
                     ) == android.content.pm.PackageManager.PERMISSION_GRANTED
                 },
+                raiseToTalk = AndroidRaiseToTalkControl(context),
                 assistantRoleHeld = {
                     val roleManager =
                         context.getSystemService(android.app.role.RoleManager::class.java)
