@@ -5,11 +5,13 @@ package hassava.app
 import hassava.core.AudioInput
 import hassava.core.HaError
 import hassava.core.HaException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
@@ -256,6 +258,55 @@ class VadAudioInputTest {
     }
 
     @Test
+    fun stopInTheGapBeforeSessionRegistrationCompletesSilently() = runTest {
+        // PR #68 review: the wrapper's flow has started (flowStarted = true)
+        // but the delegate has not registered its recorder session yet (the
+        // IO dispatcher hop in AndroidAudioInput). A stop in that gap is a
+        // stop before recording (issue #67), not a release during capture:
+        // the flow must complete silently, not throw NoSpeechDetected.
+        val detector = FakeVadDetector(List(10) { 0.1f })
+        val delegate = SessionFakeAudioInput()
+        val input = VadAudioInput(delegate, detector)
+
+        val received = mutableListOf<ByteArray>()
+        val collectJob = async { input.start().collect { received.add(it) } }
+        runCurrent() // the wrapper's flow starts; the delegate suspends pre-registration
+        input.stop() // the finger is released in the gap
+        delegate.registerSession()
+        collectJob.await() // completes normally: no HaException
+
+        assertTrue(received.isEmpty(), "no audio is sent")
+        assertTrue(detector.closed, "detector is closed")
+    }
+
+    @Test
+    fun stopAfterRegistrationBeforeFirstChunkSurfacesNoSpeechDetected() = runTest {
+        // Issue #38 preservation case (PR #68 review): the session was
+        // registered and stopped before its first read, which also yields
+        // zero chunks. Chunk count cannot separate this from a stop before
+        // registration, so the delegate's report decides: a stop that
+        // reached a registered session is a release during capture and must
+        // still surface NoSpeechDetected when no speech was detected.
+        val detector = FakeVadDetector(List(10) { 0.1f })
+        val delegate = SessionFakeAudioInput()
+        val input = VadAudioInput(delegate, detector)
+
+        val error = async {
+            assertFailsWith<HaException> {
+                input.start().collect { }
+            }
+        }
+        runCurrent() // the wrapper's flow starts; the delegate suspends pre-registration
+        delegate.registerSession() // the session is registered
+        input.stop() // released before the producer read a single chunk
+        runCurrent()
+
+        val exception = error.await()
+        assertEquals(HaError.NoSpeechDetected, exception.error)
+        assertTrue(detector.closed, "detector is closed on error")
+    }
+
+    @Test
     fun noSpeechTimeoutDoesNotFireInPushToTalkMode() = runTest {
         // Issue #38 review: in push-to-talk mode (autoEndpointEnabled =
         // false), the 5 s no-speech timeout must not end the run. The user
@@ -369,5 +420,44 @@ private class BufferedFakeChunkedAudioInput(private val totalChunks: Int) : Audi
 
     override fun stop() {
         stopped = true
+    }
+}
+
+/**
+ * Fake microphone that mimics [AndroidAudioInput]'s session registration
+ * (PR #68 review): [start] suspends before the session exists — the IO
+ * dispatcher hop — and [stop] reports through [StopAwareAudioInput]
+ * whether it arrived before registration. Tests use it to time a stop
+ * against the registration.
+ */
+private class SessionFakeAudioInput : StopAwareAudioInput {
+    private val sessionRegistered = CompletableDeferred<Unit>()
+    private var stopped = false
+    private var pendingStop = false
+
+    override val stoppedBeforeStart: Boolean get() = pendingStop
+
+    /** Registers the session, letting a suspended [start] proceed. */
+    fun registerSession() {
+        sessionRegistered.complete(Unit)
+    }
+
+    override fun start(): Flow<ByteArray> = flow {
+        sessionRegistered.await()
+        // A stop that arrived before registration completes silently.
+        if (pendingStop) return@flow
+        while (!stopped) {
+            emit(ByteArray(3200))
+            delay(100)
+        }
+    }
+
+    override fun stop() {
+        if (sessionRegistered.isCompleted) {
+            stopped = true
+            pendingStop = false
+        } else {
+            pendingStop = true
+        }
     }
 }

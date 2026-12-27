@@ -20,6 +20,13 @@ import kotlinx.coroutines.flow.channelFlow
  *   speech was detected: the wrapper throws [HaException] with
  *   [HaError.NoSpeechDetected] after the delegate's flow completes, so
  *   silence is never sent to HA.
+ * - [stop] landing after this wrapper started collecting but before the
+ *   delegate registered its recorder session (the dispatcher hop in
+ *   [AndroidAudioInput]): a stop before recording, not a release during
+ *   capture, so the flow completes silently like a stop before [start]
+ *   (issue #67, PR #68 review). The delegate reports which stop it
+ *   received through [StopAwareAudioInput]; both cases can end the flow
+ *   with zero chunks, so the chunk count cannot separate them.
  *
  * Chunks emitted before speech starts are buffered (up to the no-speech
  * timeout) and sent once speech is detected, so the opening words are not
@@ -44,11 +51,16 @@ class VadAudioInput(
 
     /**
      * Set by [stop] when called externally while the flow is running
-     * (push-to-talk release, issue #38). After the delegate's flow
-     * completes, an external stop with no speech detected surfaces
-     * [HaError.NoSpeechDetected] locally instead of sending silence to HA.
-     * Not set when [stop] is called before [start] (issue #67): that case
-     * is handled by the delegate's own stop-before-start mechanism.
+     * (push-to-talk release, issue #38) AND the stop reached a registered
+     * recorder session. After the delegate's flow completes, an external stop
+     * with no speech detected surfaces [HaError.NoSpeechDetected] locally
+     * instead of sending silence to HA. Not set when [stop] is called before
+     * [start] (issue #67), nor when it lands in the gap between this
+     * wrapper's flow starting and the delegate registering its session (the
+     * dispatcher hop in [AndroidAudioInput], PR #68 review): the delegate
+     * reports that case through [StopAwareAudioInput], and it completes
+     * silently like a stop before start. A delegate that is not
+     * [StopAwareAudioInput] falls back to the [flowStarted] check.
      * @Volatile because [stop] runs on the caller's thread while the flow
      * collects on another.
      */
@@ -131,17 +143,18 @@ class VadAudioInput(
     }
 
     override fun stop() {
-        // Only flag an external stop when the flow is actually running. A
-        // stop before start() — the run waited for the connection and the
-        // user released the button (issue #67) — is handled by the
-        // delegate's own stop-before-start mechanism (AndroidAudioInput's
-        // pendingStops), which completes the next start() silently. Flagging
-        // it here would surface a spurious NoSpeechDetected when the
-        // connection recovers and the core finally calls start().
-        if (flowStarted) {
+        // Ask the delegate first: it knows whether this stop arrived before
+        // its recorder session was registered (issue #67, PR #68 review). A
+        // stop in that gap is a stop before recording, not a release during
+        // capture, so it must complete silently — flagging it here would
+        // surface a spurious NoSpeechDetected when the delegate's flow
+        // completes with zero chunks. Only a stop that reached a registered
+        // session is an external stop during capture (issue #38).
+        delegate.stop()
+        val beforeStart = (delegate as? StopAwareAudioInput)?.stoppedBeforeStart ?: !flowStarted
+        if (flowStarted && !beforeStart) {
             externalStopRequested = true
         }
-        delegate.stop()
         // The core calls [stop] in runVoice's finally even when cancellation
         // arrived before stt-start, so [start] never ran and its finally
         // never closes the detector (issue #38 review). Close it here when

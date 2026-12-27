@@ -21,13 +21,21 @@ import kotlinx.coroutines.isActive
 /**
  * Microphone input: 16 kHz, 16-bit, mono PCM chunks (spec 01). [start] emits
  * chunks until [stop] is called; completing the flow marks the end of speech.
- * The blocking AudioRecord loop runs on the IO dispatcher.
+ * The blocking AudioRecord loop runs on the IO dispatcher. As a
+ * [StopAwareAudioInput] it also reports whether a [stop] arrived before the
+ * session was registered, so [VadAudioInput] can tell a stop before recording
+ * from a release during capture (issue #67, PR #68 review).
  */
-class AndroidAudioInput(private val context: Context) : AudioInput {
+class AndroidAudioInput(private val context: Context) : StopAwareAudioInput {
 
     private val lock = Any()
     private var session: Session? = null
     private var pendingStops = 0
+
+    @Volatile
+    private var lastStopBeforeStart = false
+
+    override val stoppedBeforeStart: Boolean get() = lastStopBeforeStart
 
     private class Session {
         // Written by stop() on the main thread, read by recordLoop() on the IO
@@ -115,9 +123,11 @@ class AndroidAudioInput(private val context: Context) : AudioInput {
             val s = session
             if (s != null) {
                 s.stopped = true
+                lastStopBeforeStart = false
             } else {
                 // No recording yet; the next start() ends speech immediately.
                 pendingStops++
+                lastStopBeforeStart = true
             }
         }
     }
