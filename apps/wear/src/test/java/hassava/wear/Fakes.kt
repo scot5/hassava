@@ -154,6 +154,16 @@ class FakeRaiseActions : RaiseSessionActions {
         runFinished = onFinished
     }
 
-    override fun cancelRun() { calls.add("cancelRun") }
+    override fun cancelRun() {
+        calls.add("cancelRun")
+        // Simulate Dispatchers.Main.immediate running a cancelled
+        // coroutine's finally inline, inside cancel() (CodeRabbit
+        // review, PR #56).
+        if (runFinishedOnCancel) runFinished?.invoke()
+    }
+
+    /** When true, [cancelRun] invokes the completion callback
+     * synchronously. */
+    var runFinishedOnCancel: Boolean = false
     override fun switchItselfOff() { calls.add("switchItselfOff") }
 }

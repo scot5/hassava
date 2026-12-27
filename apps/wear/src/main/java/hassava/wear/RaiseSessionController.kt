@@ -137,9 +137,7 @@ class RaiseSessionController(
      * run and end the session. No-op when idle. */
     fun cancelSession() = synchronized(lock) {
         if (state == State.IDLE) return@synchronized
-        closeMicLocked()
-        actions.cancelRun()
-        endLocked()
+        teardownLocked(cancelRun = true)
     }
 
     /**
@@ -167,11 +165,7 @@ class RaiseSessionController(
     fun onGateViolated() = synchronized(lock) {
         when (state) {
             State.CAPTURING -> abortLocked() // no speech yet: nothing was sent
-            State.RUN_ACTIVE -> {
-                closeMicLocked()
-                actions.cancelRun()
-                endLocked()
-            }
+            State.RUN_ACTIVE -> teardownLocked(cancelRun = true)
             State.IDLE -> Unit
         }
     }
@@ -208,8 +202,22 @@ class RaiseSessionController(
         input?.let { actions.closeMic(it) }
     }
 
+    /** Ends an active session. The generation is invalidated first: the
+     * service scope uses Dispatchers.Main.immediate, so cancelling the
+     * run can execute its completion callback synchronously, inside this
+     * call — that callback must already be stale, or it would end the
+     * session a second time and release the connection twice
+     * (CodeRabbit review, PR #56). */
+    private fun teardownLocked(cancelRun: Boolean) {
+        generation++
+        closeMicLocked()
+        if (cancelRun) actions.cancelRun()
+        endLocked()
+    }
+
     /** No speech (or a raise aborted before any run): close and reset. */
     private fun abortLocked() {
+        generation++
         closeMicLocked()
         endLocked()
     }

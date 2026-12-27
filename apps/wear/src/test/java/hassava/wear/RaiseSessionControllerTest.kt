@@ -370,4 +370,21 @@ class RaiseSessionControllerTest {
             actions.calls,
         )
     }
+
+    @Test
+    fun cancelReleasesTheConnectionOnceWhenTheCallbackFiresInline() {
+        // The service scope uses Dispatchers.Main.immediate: cancelling
+        // the run can execute its completion callback synchronously,
+        // inside cancelRun (CodeRabbit review, PR #56). The generation
+        // must already be invalidated by then.
+        val actions = FakeRaiseActions().apply { runFinishedOnCancel = true }
+        val c = controller(actions, probabilities = listOf(0.9f))
+        c.onRaise()
+        actions.chunkListener?.invoke(chunk())
+        c.cancelSession()
+        assertEquals(RaiseSessionController.State.IDLE, c.state)
+        assertEquals(1, actions.calls.count { it == "release" })
+        assertEquals(1, actions.calls.count { it == "releaseScreen" })
+        assertEquals(1, actions.calls.count { it == "closeMic" })
+    }
 }
