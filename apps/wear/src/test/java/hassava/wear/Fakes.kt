@@ -118,7 +118,9 @@ class FakeVadDetector(probabilities: List<Float>) : VadDetector {
         resetCount++
     }
 
-    override fun close() {}
+    override fun close() {
+        // No-op: the fake holds no resources.
+    }
 }
 
 /**
@@ -138,7 +140,7 @@ class FakeRaiseActions : RaiseSessionActions {
 
     override fun openMic(onChunk: (ByteArray) -> Unit): AudioInput {
         calls.add("openMic")
-        if (micFailure) throw IllegalStateException("recorder failed")
+        check(!micFailure) { "recorder failed" }
         chunkListener = onChunk
         return FakeAudioInput()
     }

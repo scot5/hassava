@@ -119,7 +119,9 @@ class RaiseAudioInputTest {
     fun captureFailureReportsTheErrorAndClosesTheChannel() = runTest {
         val delegate = object : AudioInput {
             override fun start(): Flow<ByteArray> = flow { throw IllegalStateException("recorder failed") }
-            override fun stop() {}
+            override fun stop() {
+                // No-op: the fake flow throws before any recording starts.
+            }
         }
         val errors = mutableListOf<Throwable>()
         val input = RaiseAudioInput(delegate, backgroundScope, {}, onError = { errors.add(it) })

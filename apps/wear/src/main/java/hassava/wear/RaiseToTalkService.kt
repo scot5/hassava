@@ -257,7 +257,9 @@ class RaiseToTalkService : Service(), RaiseSessionActions {
                 if (event.values[0] == 1f) controller.onRaise() else controller.onWristDrop()
             }
 
-            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
+                // No-op: accuracy changes need no action for these sensors.
+            }
         }
         tiltListener = listener
         sm.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_NORMAL, 0)
@@ -276,7 +278,9 @@ class RaiseToTalkService : Service(), RaiseSessionActions {
                 log("off-body event: onWrist=$onWrist")
             }
 
-            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
+                // No-op: accuracy changes need no action for these sensors.
+            }
         }
         offBodyListener = listener
         sm.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_NORMAL)
