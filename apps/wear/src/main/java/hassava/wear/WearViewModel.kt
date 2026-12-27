@@ -27,6 +27,10 @@ data class WearUiState(
     val error: String? = null,
     val warning: String? = null,
     val waitingForConnection: Boolean = false,
+    /** True while an assistant invocation waits for the connection before
+     * auto-listening (CodeRabbit review, PR #52: the wait must be visible
+     * and cancellable). */
+    val autoListenPending: Boolean = false,
 )
 
 /**
@@ -39,6 +43,10 @@ data class WearUiState(
  * awkward on the watch; without on-device VAD (which belongs to #49) the
  * second tap is the end-of-speech signal. The assistant invocation (ASSIST
  * intent) starts listening immediately — the first tap is already done.
+ * The button sends an explicit start or stop decided from the rendered
+ * state, not a toggle re-decided from the live connection state, so a tap
+ * meant to stop a run that already ended cannot start a new recording
+ * (CodeRabbit review, PR #52).
  *
  * The HA connection is shared process-wide through [WearHaConnection].
  * The connection is bound to screen visibility, not to this ViewModel's
@@ -56,6 +64,11 @@ class WearViewModel(
     /** True when the microphone permission is granted; injected so the
      * unit tests run on the JVM with fakes (issue #48). */
     private val micPermissionGranted: () -> Boolean = { true },
+    /** True when the user picked hassava as the device assistant; injected
+     * so the unit tests run on the JVM with fakes (CodeRabbit review,
+     * PR #52: an ASSIST intent is only honoured while the app holds the
+     * assistant role). */
+    private val assistantRoleHeld: () -> Boolean = { true },
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(WearUiState())
@@ -76,8 +89,9 @@ class WearViewModel(
     /**
      * The pending auto-listen of the current assistant invocation (issue
      * #48), or null when no invocation waits for the connection. Cancelled
-     * on screen stop, so a hidden app never starts a run when the connection
-     * recovers.
+     * by [cancel] (screen stop or the Cancel button), so a hidden app never
+     * starts a run when the connection recovers and the user can withdraw
+     * the queued invocation (CodeRabbit review, PR #52).
      */
     private var autoListenJob: Job? = null
 
@@ -130,14 +144,12 @@ class WearViewModel(
 
     /**
      * Called from the activity's onStop: cancels this screen's run and
-     * releases the shared connection (spec 01 § Connection: connect on
-     * demand while the app is visible).
+     * pending auto-listen, and releases the shared connection (spec 01 §
+     * Connection: connect on demand while the app is visible).
      */
     fun onScreenStop() {
         // A hidden app never starts a run when the connection recovers
         // (issue #48, mirrors the phone's issue #35).
-        autoListenJob?.cancel()
-        autoListenJob = null
         cancel()
         connection.release()
     }
@@ -150,22 +162,36 @@ class WearViewModel(
      * phone since #35. The user speaks and taps the button to stop and send
      * (tap-to-toggle, owner decision 2026-12-27).
      *
-     * Auto-listen is skipped when no valid HA profile is stored or the
-     * microphone permission is missing. On a cold start the run starts once
-     * the connection leaves DISCONNECTED. One attempt only: while any run is
-     * active or a reply plays, admission refuses and the user talks via the
-     * button (spec 01: one run at a time).
+     * Auto-listen is skipped when no valid HA profile is stored, the
+     * microphone permission is missing, or the app does not hold the
+     * device-assistant role (CodeRabbit review, PR #52: any app can fire
+     * an explicit ASSIST intent at the exported activity, so the intent
+     * is only honoured while the user picked hassava as the assistant;
+     * verifying the sender is the system is tracked in a follow-up
+     * issue). On a cold start the run starts once the connection leaves
+     * DISCONNECTED; the wait shows in the UI and Cancel withdraws it.
+     * One attempt only: while any run is active or a reply plays,
+     * admission refuses and the user talks via the button (spec 01: one
+     * run at a time).
      */
     fun onAssistantInvocation() {
         autoListenJob?.cancel()
         autoListenJob = viewModelScope.launch {
+            if (!assistantRoleHeld()) return@launch
             if (!hasValidProfile()) return@launch
             if (!micPermissionGranted()) return@launch
-            connection.state.first { it.status != AssistStatus.DISCONNECTED }
-            // No interrupt: an invocation never cuts off a playing reply
-            // (spec 06, CodeRabbit review of PR #44). An explicit button
-            // press still interrupts.
-            startTalking(allowInterrupt = false)
+            if (connection.state.value.status == AssistStatus.DISCONNECTED) {
+                _uiState.update { it.copy(autoListenPending = true) }
+            }
+            try {
+                connection.state.first { it.status != AssistStatus.DISCONNECTED }
+                // No interrupt: an invocation never cuts off a playing reply
+                // (spec 06, CodeRabbit review of PR #44). An explicit button
+                // press still interrupts.
+                startTalking(allowInterrupt = false)
+            } finally {
+                _uiState.update { it.copy(autoListenPending = false) }
+            }
         }
     }
 
@@ -197,21 +223,6 @@ class WearViewModel(
                 }
             }
             _uiState.update { it.copy(hasConfig = hasConfig, warning = warning) }
-        }
-    }
-
-    /**
-     * Tap-to-toggle (issue #48, owner decision 2026-12-27): a tap while
-     * listening stops the audio input and sends the speech; a tap in any
-     * other state starts a voice run (interrupting a playing reply, spec 01).
-     * Without on-device VAD (which belongs to #49) the second tap is the
-     * end-of-speech signal.
-     */
-    fun toggleTalking() {
-        if (connection.state.value.status == AssistStatus.LISTENING) {
-            stopTalking()
-        } else {
-            startTalking()
         }
     }
 
@@ -265,13 +276,17 @@ class WearViewModel(
         currentInput?.stop()
     }
 
-    /** Cancel (spec 01): works from every active state. */
+    /** Cancel (spec 01): works from every active state, and withdraws a
+     * pending auto-listen (CodeRabbit review, PR #52). */
     fun cancel() {
+        autoListenJob?.cancel()
+        autoListenJob = null
         voiceRunJob?.cancel()
         voiceRunJob = null
         currentInput?.stop()
         currentInput = null
         clearWaiting()
+        _uiState.update { it.copy(autoListenPending = false) }
         connection.currentClient()?.cancelActiveRun(runOwner)
     }
 
@@ -313,6 +328,11 @@ class WearViewModel(
                         context,
                         android.Manifest.permission.RECORD_AUDIO,
                     ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                },
+                assistantRoleHeld = {
+                    val roleManager =
+                        context.getSystemService(android.app.role.RoleManager::class.java)
+                    roleManager.isRoleHeld(android.app.role.RoleManager.ROLE_ASSISTANT)
                 },
             )
         }
