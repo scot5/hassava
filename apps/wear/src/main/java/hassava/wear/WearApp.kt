@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
@@ -12,8 +13,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -23,6 +26,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -188,6 +195,14 @@ private fun TalkScreen(state: WearUiState, viewModel: WearViewModel) {
  * A hold-to-talk button for Wear OS (issue #46). Finger down starts a voice
  * run; finger up stops the audio input (push-to-talk, no VAD in this issue).
  * No tap-mode: hold-to-talk ends on release; Silero VAD (#37) belongs to #49.
+ *
+ * Built on a plain [Box], not a Wear Compose [Button]: the Button's internal
+ * clickable consumes the pointer-down in the Main pass before an outer
+ * pointerInput sees it, so [awaitFirstDown] (which waits for an unconsumed
+ * down) never returns and the press is dead — found on the Pixel Watch 5,
+ * where the button rendered but no press ever reached the app. The phone
+ * app's HoldToTalkButton uses the same Box pattern for this reason. The
+ * Cancel button keeps using a Wear [Button]: its own onClick works fine.
  */
 @Composable
 private fun HoldToTalkButton(
@@ -198,9 +213,15 @@ private fun HoldToTalkButton(
 ) {
     val pressState by rememberUpdatedState(onPress)
     val releaseState by rememberUpdatedState(onRelease)
-    Button(
-        onClick = { },
+    Box(
         modifier = modifier
+            .fillMaxWidth()
+            .height(64.dp)
+            .background(MaterialTheme.colors.primary, RoundedCornerShape(32.dp))
+            .semantics {
+                role = Role.Button
+                contentDescription = label
+            }
             .pointerInput(Unit) {
                 awaitEachGesture {
                     awaitFirstDown()
@@ -213,8 +234,12 @@ private fun HoldToTalkButton(
                     }
                 }
             },
-        colors = ButtonDefaults.primaryButtonColors(),
+        contentAlignment = Alignment.Center,
     ) {
-        Text(label)
+        Text(
+            text = label,
+            color = MaterialTheme.colors.onPrimary,
+            style = MaterialTheme.typography.title3,
+        )
     }
 }
