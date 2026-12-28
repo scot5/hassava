@@ -330,18 +330,11 @@ def _install_fake_homeassistant() -> None:
             for key, value in {**self.DEFAULTS, **kwargs}.items():
                 setattr(self, key, value)
 
-    class EntityFilterSelectorConfig:
+    class EntityFilterSelectorConfig(_SelectorConfig):
         DECLARED = frozenset(
             {"integration", "domain", "device_class", "supported_features"}
         )
         DEFAULTS = {}
-
-        def __init__(self, **kwargs):
-            unknown = sorted(set(kwargs) - self.DECLARED)
-            if unknown:
-                raise ValueError(f"not a valid option at '{unknown[0]}'")
-            for key, value in {**self.DEFAULTS, **kwargs}.items():
-                setattr(self, key, value)
 
     class EntitySelectorConfig(_SelectorConfig):
         DECLARED = EntityFilterSelectorConfig.DECLARED | frozenset(
