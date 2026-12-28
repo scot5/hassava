@@ -110,19 +110,34 @@ def test_options_flow_saved_values_shown_and_agent_clearable(entry):
     # The form shows saved values as defaults/suggestions.
     result = asyncio.run(flow.async_step_init())
     assert result["type"] == "form"
-    data = result["data_schema"]({})
+    schema = result["data_schema"]
+
+    # The agent field carries the saved value as suggested_value (not default),
+    # so the frontend shows it but the user can still clear it.
+    agent_marker = next(
+        k for k in schema.schema if getattr(k, "key", None) == CONF_BACKGROUND_AGENT
+    )
+    assert agent_marker.description.get("suggested_value") == "conversation.hermes"
+    # No default that would prevent clearing: the schema must not auto-fill it.
+    assert agent_marker.default != "conversation.hermes"
+
+    # Schema validation: saved defaults are applied for name/limits, but the
+    # agent is NOT auto-filled (suggested_value is frontend-only).
+    data = schema({})
     assert data[CONF_AGENT_NAME] == "Custom"
     assert data[CONF_TIME_LIMIT_MINUTES] == 5
     assert data[CONF_KEEP_ANSWERS_MINUTES] == 30
-    # The agent uses suggested_value, not default: it is NOT auto-filled.
     assert CONF_BACKGROUND_AGENT not in data
 
-    # Clearing the agent: submit without it, other fields unchanged.
+    # Clearing the agent: submit without it, validated through the schema.
     submitted = {
         CONF_AGENT_NAME: "Custom",
         CONF_TIME_LIMIT_MINUTES: 5,
         CONF_KEEP_ANSWERS_MINUTES: 30,
     }
+    validated = schema(submitted)
+    assert CONF_BACKGROUND_AGENT not in validated
+
     result = asyncio.run(flow.async_step_init(submitted))
     assert result["type"] == "create_entry"
     assert CONF_BACKGROUND_AGENT not in result["data"]
