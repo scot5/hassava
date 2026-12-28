@@ -138,7 +138,7 @@ def test_options_flow_saved_values_shown_and_agent_clearable(entry):
     validated = schema(submitted)
     assert CONF_BACKGROUND_AGENT not in validated
 
-    result = asyncio.run(flow.async_step_init(submitted))
+    result = asyncio.run(flow.async_step_init(validated))
     assert result["type"] == "create_entry"
     assert CONF_BACKGROUND_AGENT not in result["data"]
     assert result["data"][CONF_AGENT_NAME] == "Custom"
