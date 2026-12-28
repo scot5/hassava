@@ -45,18 +45,20 @@ Gradle needs `JAVA_HOME` pointed at a **full JDK** (one that includes `jlink`): 
 
 Dependency versions are locked and artifacts are checksum-verified: each module has a committed `gradle.lockfile`, and `gradle/verification-metadata.xml` pins dependency checksums. After changing a version in `gradle/libs.versions.toml` or adding a dependency, regenerate both with `./gradlew --write-locks --write-verification-metadata sha256` and commit the updated files in the same change.
 
-### Deploy to a device
+### Deploy to a device or server
 
-To put the Android app on a device for testing, use the deploy script from the repo root. Do not run `adb install` or `installDebug` by hand. Ask the user first (see [Results from real devices](#results-from-real-devices)).
+To put the Android app on a device or deploy the HA integration to a server, use the deploy script from the repo root. Do not run `adb install` or `installDebug` by hand. Ask the user first (see [Results from real devices](#results-from-real-devices)).
 
-- Git Bash: `./deploy.sh <target>`
+- Git Bash: `./deploy.sh <target>[:wear|:android] [--restart]`
 - PowerShell or cmd: `.\deploy.bat <target>`
 
-The script builds the debug APK of `apps/android/` and installs it over the existing app. It does not launch the app or run lint and tests. Run it without a target to list the known ones.
+The script handles three kinds of targets from `deploy-devices.yaml` (gitignored: never commit it or copy a serial or SSH host into an issue, PR or commit):
 
-Targets are `name` and `serial` entries in `deploy-devices.yaml`, which is gitignored: never commit it or copy a serial into an issue, PR or commit. An entry may add `app: wear` to deploy the watch app (`apps/wear/`) by default instead of the phone app; `./deploy.sh <target>:wear` and `./deploy.sh <target>:android` override the default for one run. If the file is missing, the script creates it with commented examples and stops. If no device is set up or a target is missing, ask the user which device to add.
+- **Android phone/tablet** (default): `name` + `serial` entries. Builds the debug APK of `apps/android/` and installs it over the existing app.
+- **Android watch**: entries with `app: wear`. Builds and installs `apps/wear/` instead. The `:wear` and `:android` suffixes override an Android entry's default app for one run.
+- **Home Assistant server**: entries with `app: ha-integration`, an `ssh` key (e.g. `root@192.168.1.100`), and an optional `base_path` key (HA config dir on the remote, default `.`). Does a full clean on the remote: removes the old backup tar, backs up the current installation to `hassava-backup.tar.gz`, removes the old directory, then scp's the new files to `<base_path>/custom_components/hassava/`. The `--restart` flag restarts Home Assistant afterwards (`ha core restart`, falling back to `docker restart`).
 
-## Architecture rules
+The script does not launch the app or run lint and tests. Run it without a target to list the known ones. If the file is missing, the script creates it with commented examples and stops. If no target is set up or a target is missing, ask the user which one to add.
 
 These come from the specs. Breaking one is a bug.
 
