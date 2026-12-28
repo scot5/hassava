@@ -15,7 +15,7 @@ from .const import DATA_HUB, DOMAIN, HUB_DEVICE_NAME, SWITCH_BACKGROUND_AGENT
 from .hub import MANUFACTURER, HassavaHub
 
 
-async def async_setup_entry(
+async def async_setup_entry(  # NOSONAR - HA awaits this hook, so it must be async
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities
 ) -> None:
     """Add the background agent switch for the entry.
