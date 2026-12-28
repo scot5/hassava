@@ -38,13 +38,13 @@ Replies post under the user's own GitHub account. The script adds a hidden marke
   - `merge`, `ci`: the merge state, and pending and failed checks.
   - `waitingOn`: what the PR waits for.
 
-**Review bots are off.** `USE_CODERABBIT` and `USE_SONAR` at the top of the script are `false`, so `coderabbit` and `sonar` show `off`. Only turn one on when the user says that it is installed on the repository.
+**Review bots.** `USE_CODERABBIT` and `USE_SONAR` at the top of the script control whether `coderabbit` and `sonar` appear in the state. Only turn one on when the user says that it is installed on the repository.
 
 ## Loop
 
 1. Run `pr-state state <target>`.
 2. **`act`:** handle every PR in `actionable`, one at a time, as described below. Then run `state` again.
-3. **`wait`:** say in one line what you wait for. Run `pr-state wait …` as a normal foreground command, with a tool timeout of at least 6 minutes. It prints a new state. If that has `timedOut: true`, run it again. After about an hour of waiting on the same commit, stop waiting and report that CI is stuck.
+3. **`wait`:** say in one line what you wait for. Keep waiting until there is something to do or nothing is left. For short waits (up to ~4 minutes), run `pr-state wait … --max-minutes 4 --interval 1` as a foreground command. For longer waits (CI runs, CodeRabbit slots, SonarQube scans — these can take an hour or more), start `pr-state wait … --max-minutes 120 --interval 1` as a **background process** (`tools.process.start`) and end your turn; the process wakes you when it finishes. If a foreground wait returns `timedOut: true`, run it again or switch to a background process. Only stop waiting after about an hour on the same commit with no change, and report what is stuck.
 4. **`done`:** run `pr-state prune`, then report.
 
 ## Handling a PR
@@ -88,10 +88,11 @@ Some items stay open: a question for the user, a CI failure you could not fix, a
 
 Only when the user typed `shutdown`. Nobody is there to answer:
 
+- **Only run `pr-state shutdown` when `next` is `done`.** When `next` is `wait`, keep waiting — do NOT shut down. Shutting down while CI, CodeRabbit or SonarQube reviews are still pending defeats the purpose of the run. Use a background process for long waits (see Loop step 3) and let it wake you.
 - Never use `ask_user_question`. Defer what needs the user, and list it in the report.
 - An approval prompt would also block the run. At the start, remind the user that commands must be allowed to run without approval.
 - If you cannot finish your work on a PR, drop your own unfinished change with `pr-state worktree <n> --discard` and defer its items. If the folder held work from before this run, leave it alone and report it.
-- At the end, write the report first, then run `pr-state shutdown`. It refuses when there is uncommitted or unpushed work. Then do not shut down, and say why.
+- At the end (when `next` is `done`), write the report first, then run `pr-state shutdown`. It refuses when there is uncommitted or unpushed work. Then do not shut down, and say why.
 - The PC shuts down 5 minutes later. `shutdown /a` cancels it.
 
 ## Report
