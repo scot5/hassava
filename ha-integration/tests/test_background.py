@@ -275,7 +275,55 @@ def test_agent_error_gives_failed_answer(hass, hub, agent):
         answers = _events_of_type(conn, EVENT_BACKGROUND_ANSWER)
         assert len(answers) == 1
         assert answers[0]["status"] == "failed"
-        assert answers[0]["text"] == "The background agent returned an error"
+        # The exception class name is reported, never question or answer
+        # content.
+        assert answers[0]["text"] == (
+            "The background agent returned an error (RuntimeError)"
+        )
+
+    asyncio.run(scenario())
+
+
+def test_agent_error_response_gives_failed_answer(hass, hub, monkeypatch):
+    """async_converse returns an agent's HomeAssistantError as an error
+    response (with the error message as speech) instead of raising it.
+    That must never be reported as a successful answer — found while
+    testing against a real HA."""
+    _enable_agent(hub)
+    conn, device_id = _registered(hass)
+
+    async def fake_async_converse(
+        hass,
+        text,
+        conversation_id=None,
+        context=None,
+        language=None,
+        agent_id=None,
+        device_id=None,
+    ):
+        return SimpleNamespace(
+            response=SimpleNamespace(
+                speech={"plain": {"speech": "Sorry, something went wrong"}},
+                error_code="unknown",
+                response_type="error",
+            ),
+            conversation_id="c1",
+        )
+
+    monkeypatch.setattr(hub_module, "async_converse", fake_async_converse)
+
+    async def scenario():
+        request = hub.start_background(
+            device_id, "Any new email?", None, "user-1"
+        )
+        await asyncio.sleep(0.05)
+        assert request.status == "failed"
+        answers = _events_of_type(conn, EVENT_BACKGROUND_ANSWER)
+        assert len(answers) == 1
+        assert answers[0]["status"] == "failed"
+        assert "agent error response" in answers[0]["text"]
+        # The error speech must not be delivered as a successful answer.
+        assert answers[0]["text"] != "Sorry, something went wrong"
 
     asyncio.run(scenario())
 

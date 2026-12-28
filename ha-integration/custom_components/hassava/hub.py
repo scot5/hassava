@@ -103,12 +103,16 @@ class BackgroundRequest:
     finished_at: datetime | None = None
 
 
+class BackgroundAgentError(HomeAssistantError):
+    """The background agent failed; the message holds no question or answer content."""
+
+
 async def _async_ask_agent(hass: HomeAssistant, request: BackgroundRequest) -> str:
     """Run one background agent request and return the answer text.
 
     Every request starts a new conversation (spec 07). Written against the
     HA 2026.12 conversation API (async_converse); the answer text is the
-    plain speech of the intent response. Raises HomeAssistantError when
+    plain speech of the intent response. Raises BackgroundAgentError when
     the agent returns an error response.
     """
     result = await async_converse(
@@ -119,14 +123,14 @@ async def _async_ask_agent(hass: HomeAssistant, request: BackgroundRequest) -> s
         language=request.language,
         agent_id=request.agent_id,
     )
-    # IntentResponseType is a StrEnum; "error" matches IntentResponseType.ERROR.
+    # async_converse converts an agent's HomeAssistantError into an error
+    # response (with the error message as speech) instead of raising it.
+    # Never report that as a successful answer. IntentResponseType is a
+    # StrEnum; "error" matches IntentResponseType.ERROR.
     if getattr(result.response, "response_type", None) == "error":
-        speech = result.response.speech.get("plain") or {}
-        raise HomeAssistantError(
-            speech.get("speech") or "The agent returned an error"
-        )
+        raise BackgroundAgentError("agent error response")
     speech = result.response.speech.get("plain") or {}
-    return speech.get("speech") or ""
+    return (speech.get("speech") or "").strip()
 
 
 def _expires_at() -> str:
@@ -349,9 +353,22 @@ class HassavaHub:
         except asyncio.TimeoutError:
             request.status = BACKGROUND_STATUS_FAILED
             request.text = "The background agent did not answer in time"
-        except Exception:  # noqa: BLE001 - any agent error becomes `failed`
+        except Exception as err:  # noqa: BLE001 - any agent error becomes `failed`
             request.status = BACKGROUND_STATUS_FAILED
-            request.text = "The background agent returned an error"
+            if isinstance(err, BackgroundAgentError):
+                request.text = f"The background agent returned an error: {err}"
+            else:
+                # Only the exception class name reaches the client and the
+                # log — never question or answer content (spec 07).
+                request.text = (
+                    "The background agent returned an error "
+                    f"({type(err).__name__})"
+                )
+            _LOGGER.debug(
+                "Background agent request %s failed with %s",
+                request.request_id,
+                type(err).__name__,
+            )
         else:
             request.status = BACKGROUND_STATUS_SUCCESS
             request.text = text
