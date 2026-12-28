@@ -48,23 +48,38 @@ class HassavaOptionsFlow(config_entries.OptionsFlow):
         """Show the options form, or save the submitted options."""
         if user_input is not None:
             return self.async_create_entry(title="", data=user_input)
+        entry = getattr(self, "config_entry", None)
+        options = entry.options if entry is not None else {}
+        schema_dict = {
+            vol.Optional(
+                CONF_AGENT_NAME,
+                default=options.get(CONF_AGENT_NAME, DEFAULT_AGENT_NAME),
+            ): cv.string,
+            vol.Optional(
+                CONF_TIME_LIMIT_MINUTES,
+                default=options.get(
+                    CONF_TIME_LIMIT_MINUTES, DEFAULT_TIME_LIMIT_MINUTES
+                ),
+            ): cv.positive_int,
+            vol.Optional(
+                CONF_KEEP_ANSWERS_MINUTES,
+                default=options.get(
+                    CONF_KEEP_ANSWERS_MINUTES, DEFAULT_KEEP_ANSWERS_MINUTES
+                ),
+            ): cv.positive_int,
+        }
+        # Only set a default for the agent when one is saved; an explicit
+        # None default would make the key always present in submitted data.
+        saved_agent = options.get(CONF_BACKGROUND_AGENT)
+        agent_key = (
+            vol.Optional(CONF_BACKGROUND_AGENT, default=saved_agent)
+            if saved_agent is not None
+            else vol.Optional(CONF_BACKGROUND_AGENT)
+        )
+        schema_dict[agent_key] = selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="conversation")
+        )
         return self.async_show_form(
             step_id="init",
-            data_schema=vol.Schema(
-                {
-                    vol.Optional(CONF_BACKGROUND_AGENT): selector.EntitySelector(
-                        selector.EntitySelectorConfig(domain="conversation")
-                    ),
-                    vol.Optional(
-                        CONF_AGENT_NAME, default=DEFAULT_AGENT_NAME
-                    ): cv.string,
-                    vol.Optional(
-                        CONF_TIME_LIMIT_MINUTES, default=DEFAULT_TIME_LIMIT_MINUTES
-                    ): cv.positive_int,
-                    vol.Optional(
-                        CONF_KEEP_ANSWERS_MINUTES,
-                        default=DEFAULT_KEEP_ANSWERS_MINUTES,
-                    ): cv.positive_int,
-                }
-            ),
+            data_schema=vol.Schema(schema_dict),
         )

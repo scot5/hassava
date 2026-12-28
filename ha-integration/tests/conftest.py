@@ -169,7 +169,8 @@ def _install_fake_homeassistant() -> None:
     ):
         return SimpleNamespace(
             response=SimpleNamespace(
-                speech={"plain": {"speech": f"answer to: {text}"}}
+                response_type="query_answer",
+                speech={"plain": {"speech": f"answer to: {text}"}},
             ),
             conversation_id="new-conversation",
         )

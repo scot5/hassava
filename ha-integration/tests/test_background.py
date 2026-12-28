@@ -176,9 +176,12 @@ def test_offline_answer_delivered_on_next_subscribe_once_after_ack(
         register_client(hass, conn2, msg_id=1, user_id="user-1")
         subscribe_client(hass, conn2, msg_id=2)
 
-        # The subscribe result comes first, then the stored answer.
-        kinds = [kind for kind, _ in conn2.order]
-        assert kinds.index("result") < kinds.index("event")
+        # The subscribe result (msg_id=2) comes first, then the stored answer.
+        # Check the specific msg_id: the registration result (msg_id=1) is
+        # already in the order and must not satisfy this assertion.
+        result_pos = conn2.order.index(("result", 2))
+        event_pos = conn2.order.index(("event", 2))
+        assert result_pos < event_pos
         answers = _events_of_type(conn2, EVENT_BACKGROUND_ANSWER)
         assert len(answers) == 1
         assert answers[0]["request_id"] == request.request_id

@@ -108,7 +108,8 @@ async def _async_ask_agent(hass: HomeAssistant, request: BackgroundRequest) -> s
 
     Every request starts a new conversation (spec 07). Written against the
     HA 2026.12 conversation API (async_converse); the answer text is the
-    plain speech of the intent response.
+    plain speech of the intent response. Raises HomeAssistantError when
+    the agent returns an error response.
     """
     result = await async_converse(
         hass,
@@ -118,6 +119,12 @@ async def _async_ask_agent(hass: HomeAssistant, request: BackgroundRequest) -> s
         language=request.language,
         agent_id=request.agent_id,
     )
+    # IntentResponseType is a StrEnum; "error" matches IntentResponseType.ERROR.
+    if getattr(result.response, "response_type", None) == "error":
+        speech = result.response.speech.get("plain") or {}
+        raise HomeAssistantError(
+            speech.get("speech") or "The agent returned an error"
+        )
     speech = result.response.speech.get("plain") or {}
     return speech.get("speech") or ""
 
@@ -285,6 +292,14 @@ class HassavaHub:
         )
         if session is None:
             raise HomeAssistantError(f"Device {device_id} is not a hassava client")
+        # Automation-called actions have no context user; bind the request
+        # to the session's registered user so delivery checks pass (spec 07).
+        if user_id is None:
+            user_id = session.user_id
+        if user_id is None:
+            raise HomeAssistantError(
+                f"Device {device_id} has no registered user to own the request"
+            )
         running = [
             r
             for r in self.background_requests.get(session.client_id, {}).values()

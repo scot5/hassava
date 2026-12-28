@@ -157,6 +157,7 @@ def _handle_background_ack(hass: HomeAssistant, connection, msg: dict) -> None:
     connection.send_result(msg["id"])
 
 
+@callback
 def _handle_ask_background(hass: HomeAssistant, call) -> None:
     """HA action hassava.ask_background: start a background request.
 
@@ -204,6 +205,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # Like the WS commands, the action stays registered on unload; the
         # handler looks the hub up at call time and refuses when the
         # integration is not set up.
+        @callback
         def _ask_background(call) -> None:
             _handle_ask_background(hass, call)
 
