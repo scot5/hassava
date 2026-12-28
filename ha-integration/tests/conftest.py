@@ -6,6 +6,7 @@ imported. The fakes mimic only what the integration touches.
 """
 from __future__ import annotations
 
+import asyncio
 import sys
 import types
 from pathlib import Path
@@ -21,10 +22,14 @@ def _install_fake_homeassistant() -> None:
     # --- voluptuous: the integration falls back to it when probatio is absent ---
     vol = types.ModuleType("voluptuous")
 
+    _UNDEFINED = object()
+
     class _Marker:
-        def __init__(self, key, required=True):
+        def __init__(self, key, required=True, default=_UNDEFINED, description=None):
             self.key = key
             self.required = required
+            self.default = default
+            self.description = description or {}
 
         def __hash__(self):
             return hash((self.key, self.required))
@@ -35,11 +40,11 @@ def _install_fake_homeassistant() -> None:
                 and (self.key, self.required) == (other.key, other.required)
             )
 
-    def Required(key):
-        return _Marker(key, True)
+    def Required(key, default=_UNDEFINED, description=None):
+        return _Marker(key, True, default, description)
 
-    def Optional(key):
-        return _Marker(key, False)
+    def Optional(key, default=_UNDEFINED, description=None):
+        return _Marker(key, False, default, description)
 
     def In(container):
         def validator(value):
@@ -59,6 +64,7 @@ def _install_fake_homeassistant() -> None:
             return Schema(merged)
 
         def __call__(self, data):
+            data = dict(data)
             for key in self.schema:
                 if (
                     isinstance(key, _Marker)
@@ -66,6 +72,14 @@ def _install_fake_homeassistant() -> None:
                     and key.key not in data
                 ):
                     raise ValueError(f"required key not provided: {key.key}")
+            # Apply marker defaults, like real voluptuous does.
+            for key in self.schema:
+                if (
+                    isinstance(key, _Marker)
+                    and key.default is not _UNDEFINED
+                    and key.key not in data
+                ):
+                    data[key.key] = key.default
             return data
 
     vol.Schema = Schema
@@ -87,8 +101,13 @@ def _install_fake_homeassistant() -> None:
     class HomeAssistant:
         pass
 
+    class Context:
+        def __init__(self, user_id=None, **kwargs):
+            self.user_id = user_id
+
     core.callback = callback
     core.HomeAssistant = HomeAssistant
+    core.Context = Context
     sys.modules["homeassistant.core"] = core
 
     exceptions = types.ModuleType("homeassistant.exceptions")
@@ -137,12 +156,47 @@ def _install_fake_homeassistant() -> None:
     sys.modules["homeassistant.components.number"] = number
     components.number = number
 
+    # --- conversation: the background agent API (spec 07) ---
+    conversation = types.ModuleType("homeassistant.components.conversation")
+
+    async def _default_async_converse(
+        hass,
+        text,
+        conversation_id=None,
+        context=None,
+        language=None,
+        agent_id=None,
+        device_id=None,
+    ):
+        return SimpleNamespace(
+            response=SimpleNamespace(
+                response_type="query_answer",
+                speech={"plain": {"speech": f"answer to: {text}"}},
+            ),
+            conversation_id="new-conversation",
+        )
+
+    conversation.async_converse = _default_async_converse
+    sys.modules["homeassistant.components.conversation"] = conversation
+    components.conversation = conversation
+
     config_entries = types.ModuleType("homeassistant.config_entries")
 
     class ConfigEntry:
-        def __init__(self, entry_id="test-entry", domain="hassava"):
+        def __init__(self, entry_id="test-entry", domain="hassava", options=None):
             self.entry_id = entry_id
             self.domain = domain
+            self.options = dict(options or {})
+            self._background_tasks = set()
+
+        def async_create_background_task(
+            self, hass, target, name, eager_start=True
+        ):
+            """Mimic HA: a task owned by the entry, cancelled on unload."""
+            task = asyncio.get_running_loop().create_task(target)
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+            return task
 
     class ConfigFlow:
         def __init_subclass__(cls, domain=None, **kwargs):
@@ -158,6 +212,17 @@ def _install_fake_homeassistant() -> None:
         def async_abort(self, *, reason):
             return {"type": "abort", "reason": reason}
 
+    class OptionsFlow:
+        def async_show_form(self, *, step_id, data_schema):
+            return {
+                "type": "form",
+                "step_id": step_id,
+                "data_schema": data_schema,
+            }
+
+        def async_create_entry(self, *, title, data):
+            return {"type": "create_entry", "title": title, "data": data}
+
     class ConfigEntriesManager:
         def __init__(self):
             self.forwarded = []
@@ -168,10 +233,15 @@ def _install_fake_homeassistant() -> None:
 
         async def async_unload_platforms(self, entry, platforms):
             self.unloaded.append((entry, list(platforms)))
+            # Real HA cancels the entry's background tasks when the entry
+            # unloads (config_entries._async_process_on_unload).
+            for task in list(getattr(entry, "_background_tasks", ())):
+                task.cancel()
             return True
 
     config_entries.ConfigEntry = ConfigEntry
     config_entries.ConfigFlow = ConfigFlow
+    config_entries.OptionsFlow = OptionsFlow
     config_entries.ConfigEntriesManager = ConfigEntriesManager
     sys.modules["homeassistant.config_entries"] = config_entries
     ha.config_entries = config_entries
@@ -196,6 +266,21 @@ def _install_fake_homeassistant() -> None:
     cv.positive_int = positive_int
     sys.modules["homeassistant.helpers.config_validation"] = cv
     helpers.config_validation = cv
+
+    selector = types.ModuleType("homeassistant.helpers.selector")
+
+    class EntitySelectorConfig:
+        def __init__(self, domain=None, **kwargs):
+            self.domain = domain
+
+    class EntitySelector:
+        def __init__(self, config=None):
+            self.config = config
+
+    selector.EntitySelector = EntitySelector
+    selector.EntitySelectorConfig = EntitySelectorConfig
+    sys.modules["homeassistant.helpers.selector"] = selector
+    helpers.selector = selector
 
     entity = types.ModuleType("homeassistant.helpers.entity")
 
@@ -251,17 +336,47 @@ class FakeConnection:
         self.results = []  # (msg_id, result)
         self.events = []  # (msg_id, event)
         self.errors = []  # (msg_id, code, message)
+        self.order = []  # ("result"|"event"|"error", msg_id) in send order
         # websocket_api.ActiveConnection.user is the authenticated User.
         self.user = SimpleNamespace(id=user_id) if user_id is not None else None
 
     def send_result(self, msg_id, result=None):
         self.results.append((msg_id, result))
+        self.order.append(("result", msg_id))
 
     def send_event(self, msg_id, event):
         self.events.append((msg_id, event))
+        self.order.append(("event", msg_id))
 
     def send_error(self, msg_id, code, message):
         self.errors.append((msg_id, code, message))
+        self.order.append(("error", msg_id))
+
+
+class ServiceRegistry:
+    """Stand-in for hass.services: registered actions and calls."""
+
+    def __init__(self):
+        self.services = {}  # (domain, service) -> {"handler", "schema"}
+
+    def async_register(self, domain, service, handler, schema=None):
+        self.services[(domain, service)] = {
+            "handler": handler,
+            "schema": schema,
+        }
+
+    def async_remove(self, domain, service):
+        self.services.pop((domain, service), None)
+
+    async def async_call(self, domain, service, data, user_id="user-1"):
+        handler = self.services[(domain, service)]["handler"]
+        call = SimpleNamespace(
+            data=dict(data), context=SimpleNamespace(user_id=user_id)
+        )
+        result = handler(call)
+        if asyncio.iscoroutine(result):
+            return await result
+        return result
 
 
 class FakeHass:
@@ -272,6 +387,8 @@ class FakeHass:
         self.ws_commands = {}
         self.device_registry = DeviceRegistry()
         self.config_entries = ConfigEntriesManager()
+        self.services = ServiceRegistry()
+        self.config = SimpleNamespace(language="en")
 
 
 class FakeAddEntities:
@@ -369,3 +486,15 @@ def send_command_result(hass, connection, command_id, result, error=None, msg_id
     if error is not None:
         msg["error"] = error
     handler(hass, connection, msg)
+
+
+def send_background_ack(hass, connection, request_id, msg_id=98):
+    """Send a hassava/background_ack message through the WS handler."""
+    from custom_components.hassava.const import COMMAND_BACKGROUND_ACK
+
+    handler = hass.ws_commands[COMMAND_BACKGROUND_ACK]["handler"]
+    handler(
+        hass,
+        connection,
+        {"id": msg_id, "type": COMMAND_BACKGROUND_ACK, "request_id": request_id},
+    )

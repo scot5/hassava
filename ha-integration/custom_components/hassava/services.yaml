@@ -1,0 +1,20 @@
+ask_background:
+  name: Ask background agent
+  description: >-
+    Hand a question to the configured background agent. The voice run ends
+    at once and the answer arrives later as a second message on the asking
+    client (spec 07).
+  fields:
+    device_id:
+      name: Device
+      description: The hassava client device that asked the question.
+      required: true
+      selector:
+        device:
+          integration: hassava
+    query:
+      name: Query
+      description: The question for the background agent.
+      required: true
+      selector:
+        text:
