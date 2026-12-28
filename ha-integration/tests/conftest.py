@@ -25,10 +25,11 @@ def _install_fake_homeassistant() -> None:
     _UNDEFINED = object()
 
     class _Marker:
-        def __init__(self, key, required=True, default=_UNDEFINED):
+        def __init__(self, key, required=True, default=_UNDEFINED, description=None):
             self.key = key
             self.required = required
             self.default = default
+            self.description = description or {}
 
         def __hash__(self):
             return hash((self.key, self.required))
@@ -39,11 +40,11 @@ def _install_fake_homeassistant() -> None:
                 and (self.key, self.required) == (other.key, other.required)
             )
 
-    def Required(key, default=_UNDEFINED):
-        return _Marker(key, True, default)
+    def Required(key, default=_UNDEFINED, description=None):
+        return _Marker(key, True, default, description)
 
-    def Optional(key, default=_UNDEFINED):
-        return _Marker(key, False, default)
+    def Optional(key, default=_UNDEFINED, description=None):
+        return _Marker(key, False, default, description)
 
     def In(container):
         def validator(value):

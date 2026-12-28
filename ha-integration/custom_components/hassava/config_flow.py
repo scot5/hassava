@@ -68,13 +68,15 @@ class HassavaOptionsFlow(config_entries.OptionsFlow):
                 ),
             ): cv.positive_int,
         }
-        # Only set a default for the agent when one is saved; an explicit
-        # None default would make the key always present in submitted data.
+        # Use suggested_value (not default) for the agent so the saved value
+        # is shown as a suggestion but the user can still clear the field.
+        # A default would prevent clearing; no default hides the saved value.
         saved_agent = options.get(CONF_BACKGROUND_AGENT)
-        agent_key = (
-            vol.Optional(CONF_BACKGROUND_AGENT, default=saved_agent)
-            if saved_agent is not None
-            else vol.Optional(CONF_BACKGROUND_AGENT)
+        agent_key = vol.Optional(
+            CONF_BACKGROUND_AGENT,
+            description=(
+                {"suggested_value": saved_agent} if saved_agent is not None else {}
+            ),
         )
         schema_dict[agent_key] = selector.EntitySelector(
             selector.EntitySelectorConfig(domain="conversation")

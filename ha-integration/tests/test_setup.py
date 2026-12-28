@@ -96,6 +96,39 @@ def test_options_flow_saves_submitted_options():
     }
 
 
+def test_options_flow_saved_values_shown_and_agent_clearable(entry):
+    """Saved options pre-fill the form; clearing the agent removes it."""
+    entry.options = {
+        CONF_BACKGROUND_AGENT: "conversation.hermes",
+        CONF_AGENT_NAME: "Custom",
+        CONF_TIME_LIMIT_MINUTES: 5,
+        CONF_KEEP_ANSWERS_MINUTES: 30,
+    }
+    flow = HassavaOptionsFlow()
+    flow.config_entry = entry
+
+    # The form shows saved values as defaults/suggestions.
+    result = asyncio.run(flow.async_step_init())
+    assert result["type"] == "form"
+    data = result["data_schema"]({})
+    assert data[CONF_AGENT_NAME] == "Custom"
+    assert data[CONF_TIME_LIMIT_MINUTES] == 5
+    assert data[CONF_KEEP_ANSWERS_MINUTES] == 30
+    # The agent uses suggested_value, not default: it is NOT auto-filled.
+    assert CONF_BACKGROUND_AGENT not in data
+
+    # Clearing the agent: submit without it, other fields unchanged.
+    submitted = {
+        CONF_AGENT_NAME: "Custom",
+        CONF_TIME_LIMIT_MINUTES: 5,
+        CONF_KEEP_ANSWERS_MINUTES: 30,
+    }
+    result = asyncio.run(flow.async_step_init(submitted))
+    assert result["type"] == "create_entry"
+    assert CONF_BACKGROUND_AGENT not in result["data"]
+    assert result["data"][CONF_AGENT_NAME] == "Custom"
+
+
 def test_config_flow_offers_options_flow(entry):
     flow = HassavaConfigFlow.async_get_options_flow(entry)
     assert isinstance(flow, HassavaOptionsFlow)
