@@ -14,10 +14,16 @@ from custom_components.hassava.const import (
     COMMAND_RESULT,
     COMMAND_SUBSCRIBE,
     CONF_AGENT_NAME,
+    CONF_ALLOWED_AGENTS,
     CONF_BACKGROUND_AGENT,
+    CONF_DO_NOT_FORWARD_FOR,
+    CONF_ENABLED,
+    CONF_FORWARD_FOR,
     CONF_KEEP_ANSWERS_MINUTES,
     CONF_TIME_LIMIT_MINUTES,
     DATA_HUB,
+    DEFAULT_DO_NOT_FORWARD_FOR,
+    DEFAULT_FORWARD_FOR,
     DOMAIN,
     SERVICE_ASK_BACKGROUND,
 )
@@ -32,7 +38,7 @@ def test_setup_registers_ws_commands_once(hass, entry):
         COMMAND_RESULT,
         COMMAND_BACKGROUND_ACK,
     }
-    assert hass.config_entries.forwarded == [(entry, ["number"])]
+    assert hass.config_entries.forwarded == [(entry, ["number", "switch"])]
     assert (DOMAIN, SERVICE_ASK_BACKGROUND) in hass.services.services
 
     # A second setup (e.g. after a reload) must not duplicate the global
@@ -74,7 +80,11 @@ def test_options_flow_shows_form_with_defaults():
     assert result["step_id"] == "init"
     # The fake schema applies marker defaults like real voluptuous.
     data = result["data_schema"]({})
-    assert data[CONF_AGENT_NAME] == "Hermes"
+    assert data[CONF_FORWARD_FOR] == DEFAULT_FORWARD_FOR
+    assert data[CONF_DO_NOT_FORWARD_FOR] == DEFAULT_DO_NOT_FORWARD_FOR
+    assert data[CONF_ALLOWED_AGENTS] == []
+    # Empty name: the chosen agent entity's own name is used (spec 07).
+    assert data[CONF_AGENT_NAME] == ""
     assert data[CONF_TIME_LIMIT_MINUTES] == 10
     assert data[CONF_KEEP_ANSWERS_MINUTES] == 60
     assert CONF_BACKGROUND_AGENT not in data  # optional, no default
@@ -84,7 +94,10 @@ def test_options_flow_saves_submitted_options():
     flow = HassavaOptionsFlow()
     submitted = {
         CONF_BACKGROUND_AGENT: "conversation.hermes",
-        CONF_AGENT_NAME: "Hermes",
+        CONF_AGENT_NAME: "",
+        CONF_FORWARD_FOR: "email and web lookups",
+        CONF_DO_NOT_FORWARD_FOR: "lights",
+        CONF_ALLOWED_AGENTS: ["conversation.mistral"],
         CONF_TIME_LIMIT_MINUTES: 5,
         CONF_KEEP_ANSWERS_MINUTES: 30,
     }
@@ -141,6 +154,18 @@ def test_options_flow_saved_values_shown_and_agent_clearable(entry):
     result = asyncio.run(flow.async_step_init(validated))
     assert result["type"] == "create_entry"
     assert CONF_BACKGROUND_AGENT not in result["data"]
+    assert result["data"][CONF_AGENT_NAME] == "Custom"
+
+
+def test_options_save_keeps_the_switch_state(entry):
+    """Saving the form must not switch the feature back on (spec 07)."""
+    entry.options = {CONF_ENABLED: False, CONF_AGENT_NAME: "Custom"}
+    flow = HassavaOptionsFlow()
+    flow.config_entry = entry
+
+    result = asyncio.run(flow.async_step_init({CONF_AGENT_NAME: "Custom"}))
+
+    assert result["data"][CONF_ENABLED] is False
     assert result["data"][CONF_AGENT_NAME] == "Custom"
 
 

@@ -11,10 +11,14 @@ from homeassistant.helpers import config_validation as cv, selector
 
 from .const import (
     CONF_AGENT_NAME,
+    CONF_ALLOWED_AGENTS,
     CONF_BACKGROUND_AGENT,
+    CONF_DO_NOT_FORWARD_FOR,
+    CONF_FORWARD_FOR,
     CONF_KEEP_ANSWERS_MINUTES,
     CONF_TIME_LIMIT_MINUTES,
-    DEFAULT_AGENT_NAME,
+    DEFAULT_DO_NOT_FORWARD_FOR,
+    DEFAULT_FORWARD_FOR,
     DEFAULT_KEEP_ANSWERS_MINUTES,
     DEFAULT_TIME_LIMIT_MINUTES,
     DOMAIN,
@@ -41,19 +45,47 @@ class HassavaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 class HassavaOptionsFlow(config_entries.OptionsFlow):
     """Options for the background agent (spec 07 § Settings).
 
-    The feature is off while no background agent is set.
+    These decide what the model hands over and which agents may ask; the
+    switch decides whether the feature is on and, by its exposure, which
+    assistants get the tool.
     """
 
     async def async_step_init(self, user_input=None):
         """Show the options form, or save the submitted options."""
-        if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
         entry = getattr(self, "config_entry", None)
         options = entry.options if entry is not None else {}
+        if user_input is not None:
+            # Keep what this form does not show (the switch's own state), but
+            # an agent field left empty still clears the agent.
+            merged = {**options, **user_input}
+            if CONF_BACKGROUND_AGENT not in user_input:
+                merged.pop(CONF_BACKGROUND_AGENT, None)
+            return self.async_create_entry(title="", data=merged)
         schema_dict = {
+            # The routing text the model sees. Both parts are the user's
+            # choice, so the model hands over the questions they want
+            # (spec 07 § Settings).
+            vol.Optional(
+                CONF_FORWARD_FOR,
+                default=options.get(CONF_FORWARD_FOR, DEFAULT_FORWARD_FOR),
+            ): selector.TextSelector(selector.TextSelectorConfig(multiline=True)),
+            vol.Optional(
+                CONF_DO_NOT_FORWARD_FOR,
+                default=options.get(
+                    CONF_DO_NOT_FORWARD_FOR, DEFAULT_DO_NOT_FORWARD_FOR
+                ),
+            ): selector.TextSelector(selector.TextSelectorConfig(multiline=True)),
+            # Empty means every agent except the background agent itself.
+            vol.Optional(
+                CONF_ALLOWED_AGENTS,
+                default=options.get(CONF_ALLOWED_AGENTS, []),
+            ): selector.ConversationAgentSelector(
+                selector.ConversationAgentSelectorConfig(multiple=True)
+            ),
+            # Empty means the chosen agent entity's own name is used.
             vol.Optional(
                 CONF_AGENT_NAME,
-                default=options.get(CONF_AGENT_NAME, DEFAULT_AGENT_NAME),
+                default=options.get(CONF_AGENT_NAME, ""),
             ): cv.string,
             vol.Optional(
                 CONF_TIME_LIMIT_MINUTES,

@@ -52,9 +52,33 @@ The integration has no options yet, so this adds an options flow:
 | Option | Default | Meaning |
 | --- | --- | --- |
 | Background agent | none | A `conversation` entity. The feature is off while empty |
-| Spoken name | "Hermes" | Used in the tool description and confirmation |
+| Forward for | "email, web lookups and longer tasks" | What the model should hand over. Part of the tool description |
+| Do not forward for | "the calendar or controlling devices" | What the model must keep to itself. Part of the tool description |
+| Agents that may ask | none | Conversation agents allowed to hand a question over. Empty allows any agent except the background agent itself |
+| Spoken name | empty | Used in the tool description and the confirmation. Empty uses the agent entity's own name, so renaming the agent renames it everywhere, and falls back to "Hermes" only when that is unknown |
 | Time limit | 10 minutes | After this the request fails |
 | Keep answers for | 1 hour | How long an undelivered answer is kept |
+
+### The switch decides who may ask
+
+The integration adds one `switch` entity, named "Background agent", on a
+device of its own. It is named for the role and not for Hermes, because any
+capable conversation agent can fill it.
+
+- **On or off.** While it is off, `hub.start_background` refuses for both
+  routes, so the action and the tool are off together. The choice is stored
+  in the config entry's options.
+- **Exposure.** It is also the exposure point for the tool: the tool is
+  offered to an assistant only when the switch is exposed to that assistant
+  (`async_should_expose`). Settings → Voice assistants → Expose therefore
+  decides which assistants may hand a question over, like any other entity,
+  and the exposure is per assistant.
+- **Before the entity exists.** If the switch platform has not been set up
+  yet, the tool is offered, so a race does not hide the feature. HA exposes
+  a switch by default, so this matches what the user sees.
+- **Which agent.** Separately, the "Agents that may ask" option filters on
+  `llm_context.agent_id`, so only the chosen conversation agents see the
+  tool at all.
 
 ### Two ways in, one code path
 
@@ -79,7 +103,9 @@ returns at once.
    The tool is named `hassava__ask_background`, because HA requires the
    domain of the providing integration as a prefix (reported from HA
    2026.12, enforced from 2027.3), and it is offered to the Assist API
-   only. A call returns `{"status": "started"}`, or `{"error": "<reason>"}`
+   only. Its description is assembled from the agent name and the two
+   routing options above, so the user decides what the model hands over
+   without any code change. A call returns `{"status": "started"}`, or `{"error": "<reason>"}`
    with the tool result marked as an error. Every refusal reaches the model
    that way: no background agent set, a device that is not a hassava
    client, three requests already running, no owning user, and no
@@ -121,8 +147,9 @@ below.
 
 ### Rules
 
-- Refuse, with a clear error, when no background agent is set, when the device
-  is not a hassava client, or when the client already has 3 requests running.
+- Refuse, with a clear error, when no background agent is set, when the
+  switch is off, when the device is not a hassava client, or when the client
+  already has 3 requests running.
 - Refuse a call from the background agent itself (`llm_context.agent_id`), so
   it cannot call itself in a loop.
 - Every request starts a new conversation with the background agent.

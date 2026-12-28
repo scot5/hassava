@@ -7,7 +7,7 @@ DATA_HUB = "hub"
 DATA_WS_REGISTERED = "ws_commands_registered"
 DATA_SERVICE_REGISTERED = "service_registered"
 
-PLATFORMS = ["number"]
+PLATFORMS = ["number", "switch"]
 
 # WebSocket command types (wire protocol, spec 02).
 COMMAND_REGISTER = "hassava/register"
@@ -46,11 +46,22 @@ BACKGROUND_STATUS_FAILED = "failed"
 # Options flow keys and defaults (spec 07 § Settings).
 CONF_BACKGROUND_AGENT = "background_agent"
 CONF_AGENT_NAME = "agent_name"
+CONF_FORWARD_FOR = "forward_for"
+CONF_DO_NOT_FORWARD_FOR = "do_not_forward_for"
+CONF_ALLOWED_AGENTS = "allowed_agents"
+CONF_ENABLED = "background_enabled"
 CONF_TIME_LIMIT_MINUTES = "time_limit_minutes"
 CONF_KEEP_ANSWERS_MINUTES = "keep_answers_minutes"
 
 DEFAULT_AGENT_NAME = "Hermes"
+DEFAULT_FORWARD_FOR = "email, web lookups and longer tasks"
+DEFAULT_DO_NOT_FORWARD_FOR = "the calendar or controlling devices"
 DEFAULT_TIME_LIMIT_MINUTES = 10
 DEFAULT_KEEP_ANSWERS_MINUTES = 60
+
+# The switch that turns the feature on and, by being exposed to an assistant,
+# decides which assistants may hand a question over (spec 07).
+SWITCH_BACKGROUND_AGENT = "Background agent"
+HUB_DEVICE_NAME = "hassava"
 
 MAX_RUNNING_BACKGROUND_PER_CLIENT = 3

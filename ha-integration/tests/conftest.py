@@ -156,6 +156,41 @@ def _install_fake_homeassistant() -> None:
     sys.modules["homeassistant.components.number"] = number
     components.number = number
 
+    switch = types.ModuleType("homeassistant.components.switch")
+
+    class SwitchEntity:
+        hass = None
+        entity_id = None
+        state_writes = 0
+        _attr_name = None
+        _attr_unique_id = None
+
+        @property
+        def name(self):
+            return self._attr_name
+
+        @property
+        def unique_id(self):
+            return self._attr_unique_id
+
+        def async_write_ha_state(self):
+            self.state_writes += 1
+
+    switch.SwitchEntity = SwitchEntity
+    sys.modules["homeassistant.components.switch"] = switch
+    components.switch = switch
+
+    # --- homeassistant: entity exposure per assistant (spec 07) ---
+    homeassistant = types.ModuleType("homeassistant.components.homeassistant")
+
+    def async_should_expose(hass, assistant, entity_id):
+        """Exposure as HA stores it: per assistant, exposed by default."""
+        return hass.exposed.get((assistant, entity_id), True)
+
+    homeassistant.async_should_expose = async_should_expose
+    sys.modules["homeassistant.components.homeassistant"] = homeassistant
+    components.homeassistant = homeassistant
+
     # --- conversation: the background agent API (spec 07) ---
     conversation = types.ModuleType("homeassistant.components.conversation")
 
@@ -231,6 +266,12 @@ def _install_fake_homeassistant() -> None:
         async def async_forward_entry_setups(self, entry, platforms):
             self.forwarded.append((entry, list(platforms)))
 
+        def async_update_entry(self, entry, *, options=None, **kwargs):
+            """Mimic HA: update the entry in place and fire listeners."""
+            if options is not None:
+                entry.options = dict(options)
+            return True
+
         async def async_unload_platforms(self, entry, platforms):
             self.unloaded.append((entry, list(platforms)))
             # Real HA cancels the entry's background tasks when the entry
@@ -277,8 +318,40 @@ def _install_fake_homeassistant() -> None:
         def __init__(self, config=None):
             self.config = config
 
+    class TextSelectorConfig:
+        def __init__(self, multiline=False, **kwargs):
+            self.multiline = multiline
+
+    class TextSelector:
+        def __init__(self, config=None):
+            self.config = config
+
+        def __call__(self, value):
+            if not isinstance(value, str):
+                raise ValueError("string expected")
+            return value
+
+    class ConversationAgentSelectorConfig:
+        def __init__(self, multiple=False, **kwargs):
+            self.multiple = multiple
+
+    class ConversationAgentSelector:
+        def __init__(self, config=None):
+            self.config = config
+
+        def __call__(self, value):
+            if not isinstance(value, list) or not all(
+                isinstance(item, str) for item in value
+            ):
+                raise ValueError("list of conversation agents expected")
+            return value
+
     selector.EntitySelector = EntitySelector
     selector.EntitySelectorConfig = EntitySelectorConfig
+    selector.TextSelector = TextSelector
+    selector.TextSelectorConfig = TextSelectorConfig
+    selector.ConversationAgentSelector = ConversationAgentSelector
+    selector.ConversationAgentSelectorConfig = ConversationAgentSelectorConfig
     sys.modules["homeassistant.helpers.selector"] = selector
     helpers.selector = selector
 
@@ -459,6 +532,25 @@ class ServiceRegistry:
         return result
 
 
+class FakeStates:
+    """Stand-in for hass.states: entity id -> a state with a name."""
+
+    def __init__(self):
+        self._states = {}
+
+    def set(self, entity_id, name):
+        """Record an entity state with the name HA would report."""
+        self._states[entity_id] = SimpleNamespace(entity_id=entity_id, name=name)
+
+    def remove(self, entity_id):
+        """Forget an entity."""
+        self._states.pop(entity_id, None)
+
+    def get(self, entity_id):
+        """The state of an entity, or None."""
+        return self._states.get(entity_id)
+
+
 class FakeHass:
     """Stand-in for HomeAssistant: data, WS command registry, registries."""
 
@@ -469,10 +561,21 @@ class FakeHass:
         self.config_entries = ConfigEntriesManager()
         self.services = ServiceRegistry()
         self.config = SimpleNamespace(language="en")
+        self.states = FakeStates()
+        # (assistant, entity_id) -> exposed; anything unset counts as exposed,
+        # like HA's default once a new switch is exposed.
+        self.exposed = {}
+
+
+def _fake_entity_id(entity):
+    """An entity id in the shape HA would assign to the entity."""
+    domain = "switch" if type(entity).__module__.endswith("switch") else "number"
+    name = getattr(entity, "_attr_name", None) or domain
+    return f"{domain}.{name.lower().replace(' ', '_')}"
 
 
 class FakeAddEntities:
-    """Stand-in for the number platform's async_add_entities callback."""
+    """Stand-in for a platform's async_add_entities callback."""
 
     def __init__(self, hass):
         self.hass = hass
@@ -481,6 +584,8 @@ class FakeAddEntities:
     def __call__(self, entities):
         for entity in entities:
             entity.hass = self.hass
+            if getattr(entity, "entity_id", None) is None:
+                entity.entity_id = _fake_entity_id(entity)
             self.entities.append(entity)
 
 
@@ -508,6 +613,17 @@ def number_platform(hass, entry, hub, add_entities):
 
     asyncio.run(number_platform_module.async_setup_entry(hass, entry, add_entities))
     return add_entities
+
+
+@pytest.fixture
+def switch_platform(hass, entry, hub, add_entities):
+    """Set up the switch platform, which holds the background agent switch."""
+    import asyncio
+
+    from custom_components.hassava import switch as switch_platform_module
+
+    asyncio.run(switch_platform_module.async_setup_entry(hass, entry, add_entities))
+    return add_entities.entities[0]
 
 
 @pytest.fixture

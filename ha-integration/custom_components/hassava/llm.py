@@ -16,6 +16,7 @@ try:
 except ImportError:  # older HA versions
     import voluptuous as vol
 
+from homeassistant.components.homeassistant import async_should_expose
 from homeassistant.components.llm import LLMTools
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
@@ -29,7 +30,7 @@ from homeassistant.helpers.llm import (
 )
 
 from .const import DOMAIN
-from .hub import current_hub
+from .hub import HassavaHub, current_hub
 
 # HA reports a tool that is not prefixed with the domain of the integration
 # providing it, and enforces the prefix from HA 2027.3.
@@ -45,15 +46,41 @@ def _error(message: str) -> ToolResult:
     return ToolResult(data={"error": message}, error=True)
 
 
-def _description(agent_name: str) -> str:
-    """The tool description suggested in spec 07 § Integration."""
+def _description(hub: HassavaHub) -> str:
+    """The tool description, from the agent name and the routing options.
+
+    The shape is the text suggested in spec 07 § Integration; the parts that
+    say what to hand over and what to keep are the user's options, so the
+    model routes as the user wants.
+    """
+    name = hub.background_agent_name
     return (
-        f"Hand a question to {agent_name}, a slower but more capable "
-        "assistant. Use it for email, web lookups and longer tasks. Do not "
-        "use it for the calendar or to control devices. The answer arrives "
-        "later as a separate message. Afterwards, only tell the user "
-        f"briefly that you are asking {agent_name}."
+        f"Hand a question to {name}, a slower but more capable assistant. "
+        f"Use it for {hub.background_forward_for}. Do not use it for "
+        f"{hub.background_do_not_forward_for}. The answer arrives later as a "
+        "separate message. Afterwards, only tell the user briefly that you "
+        f"are asking {name}."
     )
+
+
+def _offered(hass: HomeAssistant, hub: HassavaHub, llm_context: LLMContext) -> bool:
+    """Whether this assistant and agent may be offered the tool (spec 07).
+
+    Three gates, in the order the user sets them: the switch is on, the
+    agent is one of the allowed agents (when the list is set), and the
+    switch is exposed to the assistant handling the request.
+    """
+    if not hub.background_enabled:
+        return False
+    allowed = hub.background_allowed_agents
+    if allowed and llm_context.agent_id not in allowed:
+        return False
+    entity_id = hub.background_switch_entity_id
+    if entity_id is None:
+        # The switch platform is not up yet. Do not hide the feature on a
+        # race: the switch is exposed by default once it exists.
+        return True
+    return async_should_expose(hass, llm_context.assistant, entity_id)
 
 
 class AskBackgroundTool(Tool):
@@ -67,9 +94,9 @@ class AskBackgroundTool(Tool):
     integration = DOMAIN
     parameters = ASK_BACKGROUND_PARAMETERS
 
-    def __init__(self, agent_name: str) -> None:
-        """Name the agent in the description, as spec 07 asks."""
-        self.description = _description(agent_name)
+    def __init__(self, hub: HassavaHub) -> None:
+        """Describe the agent and the routing the user configured."""
+        self.description = _description(hub)
 
     async def async_call(
         self, hass: HomeAssistant, tool_input: ToolInput, llm_context: LLMContext
@@ -119,13 +146,14 @@ def async_get_tools(
 ) -> LLMTools | None:
     """Return the hassava tools for the Assist API, or None for other APIs.
 
-    The tool is offered even with no background agent configured: the call
-    then refuses with a clear error, rather than the model silently losing
-    the tool when the option is empty (spec 07 § Rules).
+    The tool is offered whenever the switch is on and exposed to this
+    assistant, also with no background agent configured: the call then
+    refuses with a clear error, rather than the model silently losing the
+    tool when the option is empty (spec 07 § Rules).
     """
     if api_id != LLM_API_ASSIST:
         return None
     hub = current_hub(hass)
-    if hub is None:
+    if hub is None or not _offered(hass, hub, llm_context):
         return None
-    return LLMTools(tools=[AskBackgroundTool(hub.background_agent_name)])
+    return LLMTools(tools=[AskBackgroundTool(hub)])
