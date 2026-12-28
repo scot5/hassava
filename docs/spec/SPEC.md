@@ -127,5 +127,5 @@ Finish each one before starting the next, unless an owner decision records an ex
 ## Open questions
 
 - License
-- Minimum HA version: milestone 3 is verified against HA 2026.12.3 (the owner's instance); older versions are untested. The LLM tools API changes often, so pin one and test against it in milestone 4, which adds the first LLM tool (`control_client`)
+- Minimum HA version: milestone 3 is verified against HA 2026.12.3 (the owner's instance); older versions are untested. The LLM tools API changes often, so pin one and test against it in milestone 4, which adds the first LLM tool (`control_client`). The first LLM tool is now `ask_background` from spec 07 (2026-12-28), which pins HA 2026.12.3's `llm` platform and `homeassistant.helpers.llm` and the domain-prefixed tool names; `control_client` uses the same surface
 - Is elevated access on Android acceptable? See `02-device-control.md`

@@ -31,6 +31,7 @@ from .const import (
     CONF_BACKGROUND_AGENT,
     CONF_KEEP_ANSWERS_MINUTES,
     CONF_TIME_LIMIT_MINUTES,
+    DATA_HUB,
     DEFAULT_AGENT_NAME,
     DEFAULT_KEEP_ANSWERS_MINUTES,
     DEFAULT_TIME_LIMIT_MINUTES,
@@ -137,6 +138,16 @@ def _expires_at() -> str:
     """ISO-8601 UTC timestamp with Z suffix, COMMAND_EXPIRES_IN from now."""
     expires = datetime.now(timezone.utc) + timedelta(seconds=COMMAND_EXPIRES_IN)
     return expires.isoformat().replace("+00:00", "Z")
+
+
+def current_hub(hass: HomeAssistant) -> HassavaHub | None:
+    """Return the hub, or None when the config entry is not set up.
+
+    The WS command handlers, the HA action and the LLM tool (spec 07) all
+    look the hub up at call time, so they keep working across a reload.
+    """
+    data = hass.data.get(DOMAIN) or {}
+    return data.get(DATA_HUB)
 
 
 class HassavaHub:
@@ -274,6 +285,21 @@ class HassavaHub:
         )
         return float(minutes) * 60
 
+    @property
+    def background_agent_id(self) -> str | None:
+        """The configured background agent entity id, or None (spec 07).
+
+        None means the feature is off. The LLM tool compares this with the
+        agent handling a tool call, so the background agent cannot hand a
+        question to itself.
+        """
+        return self._options().get(CONF_BACKGROUND_AGENT) or None
+
+    @property
+    def background_agent_name(self) -> str:
+        """The spoken name of the background agent, "Hermes" by default."""
+        return self._options().get(CONF_AGENT_NAME, DEFAULT_AGENT_NAME)
+
     def start_background(
         self,
         device_id: str,
@@ -287,9 +313,8 @@ class HassavaHub:
         a clear reason when the request is refused. Questions and answers
         are never written to the command log or HA's log.
         """
-        options = self._options()
-        agent_id = options.get(CONF_BACKGROUND_AGENT)
-        if not agent_id:
+        agent_id = self.background_agent_id
+        if agent_id is None:
             raise HomeAssistantError("No background agent is configured")
         session = next(
             (s for s in self.sessions.values() if s.device_id == device_id), None
@@ -323,7 +348,7 @@ class HassavaHub:
             language=language or self.hass.config.language,
             user_id=user_id,
             agent_id=agent_id,
-            agent_name=options.get(CONF_AGENT_NAME, DEFAULT_AGENT_NAME),
+            agent_name=self.background_agent_name,
             time_limit_seconds=self._time_limit_seconds(),
         )
         self.background_requests.setdefault(session.client_id, {})[

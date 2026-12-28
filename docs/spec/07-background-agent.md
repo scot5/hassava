@@ -72,6 +72,21 @@ returns at once.
 
    It returns `{"status": "started"}`, or an error the model must report.
 
+   How it is built: the integration contributes the tool through HA's `llm`
+   platform (`custom_components/hassava/llm.py`, `async_get_tools`), which
+   HA calls for every API instance it builds for a conversation agent, so
+   the model sees the tool next to its others without extra configuration.
+   The tool is named `hassava__ask_background`, because HA requires the
+   domain of the providing integration as a prefix (reported from HA
+   2026.12, enforced from 2027.3), and it is offered to the Assist API
+   only. A call returns `{"status": "started"}`, or `{"error": "<reason>"}`
+   with the tool result marked as an error. Every refusal reaches the model
+   that way: no background agent set, a device that is not a hassava
+   client, three requests already running, no owning user, and no
+   `llm_context.device_id`. A call from the background agent itself
+   (`llm_context.agent_id` equal to the configured agent entity) is refused
+   before a request starts, so it cannot loop.
+
 2. **HA action `hassava.ask_background`** (`device_id`, `query`), for the
    direct "ask Hermes" sentence, which skips the model:
 
@@ -93,6 +108,16 @@ returns at once.
 
 These replace the current "Ask Hermes" script. Remove that script from Assist
 so the model does not see two tools for the same job.
+
+### Pinned LLM API
+
+The LLM tools API changes often (SPEC.md § Open questions), so this spec
+pins it for its own tool and for the tools in specs 02 and 05: HA 2026.12.3
+with the `llm` platform (`async_get_tools`) and `homeassistant.helpers.llm`
+(`LLMContext`, `Tool`, `ToolInput`, `ToolResult`), and tool names prefixed
+with the integration's domain. Checked against the HA source on 2026-12-28,
+not yet on a running instance: the tool route is the first on-device check
+below.
 
 ### Rules
 
@@ -246,9 +271,10 @@ acknowledged:
 
 ## Check first
 
-- [ ] Can the Mistral conversation agent use a second LLM API next to Assist
+- [x] Can the Mistral conversation agent use a second LLM API next to Assist
   on the owner's HA 2026.12.3? The tool in this spec depends on it. The
-  "ask Hermes" sentence does not.
+  "ask Hermes" sentence does not. **Verified by owner report on 2026-12-28**
+  (recorded in issue #63): it can. No new run was made in that session.
 - [ ] Does the llama.cpp conversation entity wait long enough for a slow
   Hermes answer, or does it time out first?
 

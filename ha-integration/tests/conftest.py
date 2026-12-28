@@ -321,6 +321,86 @@ def _install_fake_homeassistant() -> None:
     sys.modules["homeassistant.helpers.device_registry"] = device_registry
     helpers.device_registry = device_registry
 
+    # --- llm: the API a conversation agent gets its tools from (spec 07) ---
+    llm_component = types.ModuleType("homeassistant.components.llm")
+
+    class LLMTools:
+        def __init__(self, tools, prompt=None):
+            self.tools = tools
+            self.prompt = prompt
+
+    llm_component.LLMTools = LLMTools
+    sys.modules["homeassistant.components.llm"] = llm_component
+    components.llm = llm_component
+
+    llm_helpers = types.ModuleType("homeassistant.helpers.llm")
+
+    LLM_API_ASSIST = "assist"
+    LLM_API_HOME_ASSISTANT = "homeassistant"
+
+    class LLMContext:
+        def __init__(
+            self,
+            platform="conversation",
+            context=None,
+            language=None,
+            assistant="conversation",
+            device_id=None,
+            agent_id=None,
+        ):
+            self.platform = platform
+            self.context = context
+            self.language = language
+            self.assistant = assistant
+            self.device_id = device_id
+            self.agent_id = agent_id
+
+    class ToolInput:
+        def __init__(self, tool_name, tool_args, id="tool-call-1", external=False):
+            self.tool_name = tool_name
+            self.tool_args = tool_args
+            self.id = id
+            self.external = external
+
+    class ToolResult:
+        def __init__(self, data, error=False):
+            self.data = data
+            self.error = error
+
+    class ToolAnnotations:
+        def __init__(
+            self,
+            read_only=False,
+            destructive=True,
+            idempotent=False,
+            open_world=True,
+        ):
+            self.read_only = read_only
+            self.destructive = destructive
+            self.idempotent = idempotent
+            self.open_world = open_world
+
+    class Tool:
+        name = None
+        title = None
+        description = None
+        parameters = Schema({})
+        annotations = ToolAnnotations()
+        integration = None
+
+        async def async_call(self, hass, tool_input, llm_context):
+            raise NotImplementedError
+
+    llm_helpers.LLM_API_ASSIST = LLM_API_ASSIST
+    llm_helpers.LLM_API_HOME_ASSISTANT = LLM_API_HOME_ASSISTANT
+    llm_helpers.LLMContext = LLMContext
+    llm_helpers.Tool = Tool
+    llm_helpers.ToolAnnotations = ToolAnnotations
+    llm_helpers.ToolInput = ToolInput
+    llm_helpers.ToolResult = ToolResult
+    sys.modules["homeassistant.helpers.llm"] = llm_helpers
+    helpers.llm = llm_helpers
+
 
 _install_fake_homeassistant()
 
