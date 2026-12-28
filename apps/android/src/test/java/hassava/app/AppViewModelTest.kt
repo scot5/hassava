@@ -6,6 +6,7 @@ import hassava.core.AssistStatus
 import hassava.core.AudioInput
 import hassava.core.HaError
 import hassava.core.HaException
+import hassava.vad.VadDetector
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob

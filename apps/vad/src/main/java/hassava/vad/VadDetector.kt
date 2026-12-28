@@ -1,14 +1,18 @@
-package hassava.app
+package hassava.vad
 
 /**
- * On-device voice activity detection (issue #37). Implementations process
- * PCM chunks (16 kHz, 16-bit, mono) and return a speech probability;
- * [VadAudioInput] uses it to end a voice run on silence or to surface
- * [hassava.core.HaError.NoSpeechDetected].
+ * On-device voice activity detection (issue #37, shared since issue #54).
+ * Implementations process PCM chunks (16 kHz, 16-bit, mono) and return a
+ * speech probability. The phone app's `VadAudioInput` uses it to end a
+ * voice run on silence or to surface
+ * [hassava.core.HaError.NoSpeechDetected]; the watch app's `RaiseVad` uses
+ * it to tell speech from silence on a raise.
  *
  * Use a fresh instance per run, like any [hassava.core.AudioInput]: a run
  * retires the previous run's endpoints, and sharing one detector between
- * runs would let that retirement carry state into the new run.
+ * runs would let that retirement carry state into the new run. (The watch
+ * reuses one detector across raise sessions and calls [reset] between
+ * them.)
  */
 interface VadDetector {
     /**
