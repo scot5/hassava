@@ -111,6 +111,12 @@ so the model does not see two tools for the same job.
 - **Bind each request to the HA user that asked.** An offline session can be
   taken over by another user (spec 02). Answers can hold email content, so
   only deliver to a session with the same `user_id`.
+- **Automation-called actions have no context user.** When `user_id` is
+  `None` (for example an automation calling `hassava.ask_background`),
+  `start_background` resolves the owner from the target session's registered
+  `user_id`. If the session has no registered user, the request is rejected
+  with a clear error. The same-user delivery and acknowledgement checks are
+  unchanged.
 - Keep requests in memory only. An HA restart loses them.
 - Do not write questions or answers to the command log or HA's log.
 
