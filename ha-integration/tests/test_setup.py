@@ -157,6 +157,39 @@ def test_options_flow_saved_values_shown_and_agent_clearable(entry):
     assert result["data"][CONF_AGENT_NAME] == "Custom"
 
 
+def test_options_flow_allowed_agents_is_a_multiple_entity_selector():
+    """HA's conversation-agent selector holds one agent, so pick entities.
+
+    Building the form with an option a selector does not declare is what
+    broke the options flow on a real instance (400 Bad Request): the fake
+    selectors reject undeclared options like HA does (spec 07).
+    """
+    flow = HassavaOptionsFlow()
+    result = asyncio.run(flow.async_step_init())
+    schema = result["data_schema"]
+    marker = next(
+        key for key in schema.schema if getattr(key, "key", None) == CONF_ALLOWED_AGENTS
+    )
+    field = schema.schema[marker]
+    assert type(field).__name__ == "EntitySelector"
+    assert field.config.domain == "conversation"
+    assert field.config.multiple is True
+
+
+def test_options_flow_routing_fields_are_multiline_text():
+    """The two routing texts are free text, so they get a text area."""
+    flow = HassavaOptionsFlow()
+    result = asyncio.run(flow.async_step_init())
+    schema = result["data_schema"]
+    for key_name in (CONF_FORWARD_FOR, CONF_DO_NOT_FORWARD_FOR):
+        marker = next(
+            key for key in schema.schema if getattr(key, "key", None) == key_name
+        )
+        field = schema.schema[marker]
+        assert type(field).__name__ == "TextSelector"
+        assert field.config.multiline is True
+
+
 def test_options_save_keeps_the_switch_state(entry):
     """Saving the form must not switch the feature back on (spec 07)."""
     entry.options = {CONF_ENABLED: False, CONF_AGENT_NAME: "Custom"}

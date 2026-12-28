@@ -310,42 +310,86 @@ def _install_fake_homeassistant() -> None:
 
     selector = types.ModuleType("homeassistant.helpers.selector")
 
-    class EntitySelectorConfig:
-        def __init__(self, domain=None, **kwargs):
-            self.domain = domain
+    class _SelectorConfig:
+        """A selector config, which rejects options the selector does not declare.
 
-    class EntitySelector:
+        Real HA validates a selector's config against a probatio schema that
+        rejects undeclared keys, so an option a selector does not have fails
+        while the form is built ("not a valid option at '<key>'"). Mirroring
+        that here is what stops an options flow from only breaking on a real
+        instance.
+        """
+
+        DECLARED = frozenset()
+        DEFAULTS = {}
+
+        def __init__(self, **kwargs):
+            unknown = sorted(set(kwargs) - self.DECLARED)
+            if unknown:
+                raise ValueError(f"not a valid option at '{unknown[0]}'")
+            for key, value in {**self.DEFAULTS, **kwargs}.items():
+                setattr(self, key, value)
+
+    class EntityFilterSelectorConfig:
+        DECLARED = frozenset(
+            {"integration", "domain", "device_class", "supported_features"}
+        )
+        DEFAULTS = {}
+
+        def __init__(self, **kwargs):
+            unknown = sorted(set(kwargs) - self.DECLARED)
+            if unknown:
+                raise ValueError(f"not a valid option at '{unknown[0]}'")
+            for key, value in {**self.DEFAULTS, **kwargs}.items():
+                setattr(self, key, value)
+
+    class EntitySelectorConfig(_SelectorConfig):
+        DECLARED = EntityFilterSelectorConfig.DECLARED | frozenset(
+            {"exclude_entities", "include_entities", "multiple", "reorder"}
+        )
+        DEFAULTS = {"multiple": False}
+
+    class TextSelectorConfig(_SelectorConfig):
+        DECLARED = frozenset(
+            {"multiline", "prefix", "suffix", "type", "autocomplete", "multiple"}
+        )
+        DEFAULTS = {"multiline": False, "multiple": False}
+
+    class ConversationAgentSelectorConfig(_SelectorConfig):
+        # HA 2026.12: the only config key is the language, and the selector
+        # holds one agent, so there is no multiple agents option.
+        DECLARED = frozenset({"language"})
+        DEFAULTS = {}
+
+    class _Selector:
         def __init__(self, config=None):
             self.config = config
 
-    class TextSelectorConfig:
-        def __init__(self, multiline=False, **kwargs):
-            self.multiline = multiline
+    class EntitySelector(_Selector):
+        def __call__(self, value):
+            if getattr(self.config, "multiple", False):
+                if not isinstance(value, list) or not all(
+                    isinstance(item, str) for item in value
+                ):
+                    raise ValueError("list of entity ids expected")
+                return value
+            if not isinstance(value, str):
+                raise ValueError("entity id expected")
+            return value
 
-    class TextSelector:
-        def __init__(self, config=None):
-            self.config = config
-
+    class TextSelector(_Selector):
         def __call__(self, value):
             if not isinstance(value, str):
                 raise ValueError("string expected")
             return value
 
-    class ConversationAgentSelectorConfig:
-        def __init__(self, multiple=False, **kwargs):
-            self.multiple = multiple
-
-    class ConversationAgentSelector:
-        def __init__(self, config=None):
-            self.config = config
-
+    class ConversationAgentSelector(_Selector):
         def __call__(self, value):
-            if not isinstance(value, list) or not all(
-                isinstance(item, str) for item in value
-            ):
-                raise ValueError("list of conversation agents expected")
+            if not isinstance(value, str):
+                raise ValueError("one conversation agent expected")
             return value
 
+    selector.EntityFilterSelectorConfig = EntityFilterSelectorConfig
     selector.EntitySelector = EntitySelector
     selector.EntitySelectorConfig = EntitySelectorConfig
     selector.TextSelector = TextSelector

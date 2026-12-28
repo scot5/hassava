@@ -76,11 +76,13 @@ class HassavaOptionsFlow(config_entries.OptionsFlow):
                 ),
             ): selector.TextSelector(selector.TextSelectorConfig(multiline=True)),
             # Empty means every agent except the background agent itself.
+            # A conversation-agent selector holds one agent only (HA 2026.12),
+            # so the agents are picked as conversation entities.
             vol.Optional(
                 CONF_ALLOWED_AGENTS,
                 default=options.get(CONF_ALLOWED_AGENTS, []),
-            ): selector.ConversationAgentSelector(
-                selector.ConversationAgentSelectorConfig(multiple=True)
+            ): selector.EntitySelector(
+                selector.EntitySelectorConfig(domain="conversation", multiple=True)
             ),
             # Empty means the chosen agent entity's own name is used.
             vol.Optional(
