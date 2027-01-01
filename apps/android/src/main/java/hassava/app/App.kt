@@ -2,6 +2,7 @@ package hassava.app
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +22,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -109,6 +111,33 @@ private fun SettingsScreen(state: UiState, viewModel: AppViewModel) {
     }
 }
 
+/**
+ * Asks once, on Android 17 and later, for the local network permission the
+ * app needs to reach a Home Assistant on the LAN (spec 01 § Connection).
+ *
+ * targetSdk 37 puts the app under local network protection: every connection
+ * to a private address is dropped until this runtime permission is granted,
+ * which the client reports as an unreachable HA. The connection retries with
+ * backoff, so granting it later is enough; nothing has to be restarted.
+ */
+@Composable
+private fun RequestLocalNetworkPermission() {
+    val context = LocalContext.current
+    val launcher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { }
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= 37 &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACCESS_LOCAL_NETWORK,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            launcher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+        }
+    }
+}
+
 @Composable
 private fun TalkScreen(
     state: UiState,
@@ -121,6 +150,8 @@ private fun TalkScreen(
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { }
+    // The LAN permission this screen's connection depends on (Android 17).
+    RequestLocalNetworkPermission()
     val busy = state.status == AssistStatus.LISTENING ||
         state.status == AssistStatus.PROCESSING ||
         state.status == AssistStatus.SPEAKING

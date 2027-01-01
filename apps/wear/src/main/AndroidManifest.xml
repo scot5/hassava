@@ -1,6 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Android 17 (API 37) local network protection: with targetSdk 37 the
+         system blocks every connection to a LAN address unless this runtime
+         permission is granted, so a Home Assistant on the local network is
+         unreachable without it (spec 01 § Connection). Requested at runtime
+         when the talk screen opens. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Raise to talk (issue #49): microphone foreground service, its
