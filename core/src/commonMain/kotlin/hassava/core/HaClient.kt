@@ -6,14 +6,18 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ProducerScope
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.isActive
@@ -70,10 +74,43 @@ class HaClient(
 
         /** The PipelineFailure message when a capture failure carries no message of its own. */
         const val AUDIO_INPUT_FAILURE_MESSAGE = "Audio input failed"
+
+        /** Answers buffered for a slow collector; the integration re-sends what
+         * was not acknowledged, so dropping the oldest is safe (spec 07). */
+        const val BACKGROUND_EVENT_BUFFER = 32
+
+        /** Request ids remembered to drop repeats (spec 02); bounded so a long
+         * session cannot grow without limit. */
+        const val MAX_REMEMBERED_BACKGROUND = 64
+
+        /** The Failure reason when the platform speaker throws without a message. */
+        const val BACKGROUND_PLAYBACK_FAILURE = "Playback failed"
     }
 
     private val _state = MutableStateFlow(AssistState())
     val state: StateFlow<AssistState> = _state.asStateFlow()
+
+    /**
+     * Background agent events for the app (spec 07): a pending request and,
+     * later, its answer. Each event is emitted once: a repeat the integration
+     * re-sends is dropped, and an answer this client already acknowledged is
+     * acknowledged again (spec 02). A client that is not collecting misses
+     * the event, but an answer it never acknowledged is sent again on the
+     * next subscribe.
+     */
+    private val _backgroundEvents = MutableSharedFlow<BackgroundEvent>(
+        extraBufferCapacity = BACKGROUND_EVENT_BUFFER,
+        // The connection loop must never wait for a slow collector: the
+        // integration keeps an unacknowledged answer and re-sends it.
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val backgroundEvents: SharedFlow<BackgroundEvent> = _backgroundEvents.asSharedFlow()
+
+    /** Request ids already handed to the app, so a repeat is dropped (spec 02). */
+    private val shownRequests = RememberedRequests(MAX_REMEMBERED_BACKGROUND)
+
+    /** Request ids this client acknowledged, so a repeat is acknowledged again. */
+    private val acknowledgedRequests = RememberedRequests(MAX_REMEMBERED_BACKGROUND)
 
     private val mutex = Mutex()
     private var lastCommandId = 0
@@ -87,6 +124,12 @@ class HaClient(
     private val activeRuns = mutableMapOf<Int, Any?>()
     private var activeAudio: ActiveAudio? = null
     private var currentRunId: Int? = null
+    /** Identity of the background answer being spoken, or null (spec 07). A
+     * token, not a boolean: a playback that a run or a drop retired must not
+     * reset the state when it returns. */
+    private var backgroundPlayback: Any? = null
+    /** The screen token the background playback belongs to, for [cancelActiveRun]. */
+    private var backgroundPlaybackOwner: Any? = null
     private var connectionJob: Job? = null
     /** The device_id the integration returned at registration (spec 02). */
     private var deviceId: String? = null
@@ -99,8 +142,8 @@ class HaClient(
         connectionJob = scope.launch { connectionLoop() }
     }
 
-    /** Stops the connection loop, closes the socket and ends every active run.
-     * Final: a stopped client cannot be started again. */
+    /** Stops the connection loop, closes the socket and ends every active run
+     * and background playback. Final: a stopped client cannot be started again. */
     fun stop() {
         connectionJob?.cancel()
         sessionJob?.cancel()
@@ -115,6 +158,8 @@ class HaClient(
                     connectSignal.completeExceptionally(CancellationException("HaClient stopped"))
                 }
                 currentRunId = null
+                backgroundPlayback = null
+                backgroundPlaybackOwner = null
                 val open = pending.values.toList()
                 pending.clear()
                 activeRuns.clear()
@@ -510,6 +555,10 @@ class HaClient(
      * state returns to Idle when this call retires the current run, and also
      * when no run is current any more: a collector cancelled just before can
      * already have deregistered its run and left the status active.
+     *
+     * Background speech is cancelled like a run, with the same owner filter
+     * (spec 07): Cancel stops it from every active state, and a background
+     * request that is still running is not stopped in this version.
      */
     fun cancelActiveRun(owner: Any? = null) {
         scope.launch {
@@ -531,6 +580,9 @@ class HaClient(
      * the state resets when the current run was retired or no run is current
      * any more — a collector cancelled just before can already have
      * deregistered its run and left the status active.
+     *
+     * Background speech is retired like a reply: Cancel stops it from every
+     * status, and with a token it stops only that screen's speech (spec 07).
      */
     private suspend fun retireRuns(owner: Any?): RetiredRuns = mutex.withLock {
         val ids = mutableListOf<Int>()
@@ -539,15 +591,28 @@ class HaClient(
         }
         val current = currentRunId
         val retiredCurrent = current != null && current in ids
-        val audio = if (retiredCurrent) activeAudio else null
+        val retiredSpeech = backgroundPlayback != null &&
+            (owner == null || backgroundPlaybackOwner === owner)
+        val audio = if (retiredCurrent || retiredSpeech) activeAudio else null
         for (id in ids) {
             activeRuns.remove(id)
         }
+        if (retiredSpeech) {
+            backgroundPlayback = null
+            backgroundPlaybackOwner = null
+        }
         if (retiredCurrent) {
-            activeAudio = null
             currentRunId = null
         }
-        RetiredRuns(ids, audio, retiredCurrent || current == null)
+        if (audio != null) activeAudio = null
+        // Background speech keeps the status active with no run, so another
+        // screen's Cancel must not return the shared state to idle (spec 07).
+        RetiredRuns(
+            ids = ids,
+            audio = audio,
+            resetState = retiredCurrent || retiredSpeech ||
+                (current == null && backgroundPlayback == null),
+        )
     }
 
     /** Unsubscribes each retired run and closes its message channel. */
@@ -597,6 +662,11 @@ class HaClient(
                 previous = activeAudio
                 val retired = activeRuns.keys.toList()
                 activeRuns.clear()
+                // A new run stops background speech like it stops a reply
+                // (spec 01, 07): the playback's own cleanup then finds its
+                // token gone and leaves the new run's state alone.
+                backgroundPlayback = null
+                backgroundPlaybackOwner = null
                 activeAudio = audio
                 sendRetirementUnsubscribes(retired)
                 // Check the transport before registering the run, so a dead
@@ -660,7 +730,8 @@ class HaClient(
      */
     private suspend fun stopRetiredAudio(previous: ActiveAudio?, audio: ActiveAudio?) {
         previous?.let { old ->
-            if (old.input !== audio?.input) old.input.stop()
+            val oldInput = old.input
+            if (oldInput != null && oldInput !== audio?.input) oldInput.stop()
             if (old.output !== audio?.output) old.output.stop()
         }
     }
@@ -681,7 +752,10 @@ class HaClient(
                 val active = activeRuns.containsKey(id)
                 activeRuns.remove(id)
                 if (currentRunId == id) currentRunId = null
-                if (activeRuns.isEmpty()) activeAudio = null
+                // A background playback started between the run's last event
+                // and this cleanup owns the slot now (spec 07): clearing it
+                // would leave the speech unstoppable by Cancel.
+                if (activeRuns.isEmpty() && backgroundPlayback == null) activeAudio = null
                 active
             }
             if (!completed && stillActive) {
@@ -711,6 +785,91 @@ class HaClient(
             if (currentRunId == id) {
                 _state.value = transform(_state.value)
             }
+        }
+    }
+
+    // --- Background agent (spec 07) ---
+
+    /**
+     * Acknowledges a background answer the app has taken, so the integration
+     * deletes it and stops re-sending it (spec 02, 07). Fire and forget: the
+     * answer is shown or stored by then, and a lost acknowledgement is
+     * repeated when the answer is delivered again.
+     */
+    fun acknowledgeBackground(requestId: String) {
+        if (requestId.isEmpty()) return
+        scope.launch {
+            mutex.withLock { acknowledgedRequests.add(requestId) }
+            sendBackgroundAck(requestId)
+        }
+    }
+
+    /**
+     * Speaks a background answer through [audioOutput] (spec 07).
+     *
+     * The output is registered as the active audio, so a new run,
+     * [cancelActiveRun] or [stop] ends the speech like it ends a reply
+     * (spec 01 § State machine). Refused unless the status is
+     * [AssistStatus.IDLE], so an answer never talks over a run: the caller
+     * keeps it and tries again when the status returns to idle.
+     *
+     * [url] is the answer's `tts_url`, resolved against the HA URL: an
+     * absolute URL outside that origin is refused, like a reply's. Only
+     * [BackgroundSpeech.Played] means the user heard it.
+     */
+    suspend fun playBackgroundAnswer(
+        url: String,
+        audioOutput: AudioOutput,
+        owner: Any? = null,
+    ): BackgroundSpeech {
+        val resolved = config.resolveUrl(url) ?: return BackgroundSpeech.Refused
+        val token = Any()
+        val started = mutex.withLock {
+            // A stopped or disconnected client has no session to speak over;
+            // the caller keeps the answer and retries when it is idle again.
+            if (_state.value.status == AssistStatus.IDLE && connected) {
+                activeAudio = ActiveAudio(input = null, output = audioOutput)
+                backgroundPlayback = token
+                backgroundPlaybackOwner = owner
+                _state.value = _state.value.copy(status = AssistStatus.SPEAKING)
+                true
+            } else {
+                false
+            }
+        }
+        if (!started) return BackgroundSpeech.Busy
+        val failure = try {
+            audioOutput.play(resolved)
+            null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            e.message ?: BACKGROUND_PLAYBACK_FAILURE
+        } finally {
+            // Only a playback that still owns the slot returns the state to
+            // idle: a run, Cancel, a stop or a drop that retired it gave the
+            // shared state its own meaning by then.
+            mutex.withLock {
+                if (backgroundPlayback === token) {
+                    backgroundPlayback = null
+                    backgroundPlaybackOwner = null
+                    activeAudio = null
+                    if (_state.value.status == AssistStatus.SPEAKING) {
+                        _state.value = _state.value.copy(status = AssistStatus.IDLE)
+                    }
+                }
+            }
+        }
+        return if (failure == null) BackgroundSpeech.Played else BackgroundSpeech.Failed(failure)
+    }
+
+    /** Sends one background acknowledgement, best effort (spec 02, 07). */
+    private suspend fun sendBackgroundAck(requestId: String) {
+        try {
+            sendNumbered(null) { backgroundAckMessage(it, requestId) }
+        } catch (_: Exception) {
+            // The socket is gone; the integration re-sends the answer on the
+            // next subscribe because it was never deleted.
         }
     }
 
@@ -805,10 +964,46 @@ class HaClient(
     }
 
     private suspend fun dispatch(id: Int, message: ServerMessage) {
+        // Background events belong to no run: they are routed before the
+        // channel lookup, so they arrive even when no run is active and never
+        // reach a run's collector (spec 07).
+        if (message is ServerMessage.Event && dispatchBackgroundEvent(message.event)) return
         val channel = mutex.withLock { pending[id] } ?: return
         // The run may have finished and closed its channel after the lookup;
         // a closed receiver must not throw into the connection loop.
         channel.trySend(message)
+    }
+
+    /**
+     * Routes one background agent event to [backgroundEvents] (spec 07).
+     * Returns true for both background types, also when the event is dropped:
+     * they never belong to a run.
+     *
+     * The owner token is the one of the run that is current when the frame is
+     * read. The asking run is still active when `background_pending` arrives,
+     * and after a reconnect there is no owner.
+     */
+    private suspend fun dispatchBackgroundEvent(event: JsonObject): Boolean {
+        val type = event["type"].str()
+        if (type != BACKGROUND_EVENT_PENDING && type != BACKGROUND_EVENT_ANSWER) return false
+        val owner = mutex.withLock { currentRunId?.let { activeRuns[it] } }
+        val parsed = parseBackgroundEvent(event, owner) ?: return true
+        // Pending and answer share one request id, so the repeat check is per
+        // type: the answer to a pending request is not a repeat.
+        if (mutex.withLock { shownRequests.add("$type:${parsed.requestId}") }) {
+            _backgroundEvents.tryEmit(parsed)
+            return true
+        }
+        // A repeat: the integration re-sends an answer it never saw
+        // acknowledged (spec 02). A client that had already taken it
+        // acknowledges it again, so a lost acknowledgement does not leave the
+        // integration re-sending forever.
+        if (parsed is BackgroundEvent.Answer &&
+            mutex.withLock { acknowledgedRequests.contains(parsed.requestId) }
+        ) {
+            sendBackgroundAck(parsed.requestId)
+        }
+        return true
     }
 
     /** Starts registration and command collection for the current connection (spec 02). */
@@ -1013,6 +1208,10 @@ class HaClient(
             activeRuns.clear()
             activeAudio = null
             currentRunId = null
+            // A dropped connection ends background speech too: its playback
+            // must not return the state to idle over the error.
+            backgroundPlayback = null
+            backgroundPlaybackOwner = null
             open to a
         }
         // A run suspended in playback or recording must not hang on a dead
@@ -1220,8 +1419,10 @@ class HaClient(
 /** Spec 01: audio is 16 kHz, 16-bit, mono PCM. */
 private const val SAMPLE_RATE = 16000
 
-/** The audio endpoints of the active voice run, so cancel and stop can reach them. */
-private class ActiveAudio(val input: AudioInput, val output: AudioOutput)
+/** The audio endpoints holding the shared status: a voice run's input and
+ * output, or a background answer's output alone (spec 07). A null input means
+ * nothing is recording and Cancel only stops the playback. */
+private class ActiveAudio(val input: AudioInput?, val output: AudioOutput)
 
 /** What [HaClient.cancelActiveRun] retired: the run ids, the current run's
  * audio to stop (null when the current run was not retired), and whether the
@@ -1250,4 +1451,22 @@ private class SttGate {
         }
         return if (sttStarted) handlerId else null
     }
+}
+
+/**
+ * Remembers request ids in arrival order, bounded so a long session cannot
+ * grow without limit. Spec 02: a repeated request id is dropped, and an answer
+ * the client had already acknowledged is acknowledged again.
+ */
+private class RememberedRequests(private val max: Int) {
+    private val ids = LinkedHashSet<String>()
+
+    /** Returns true when the id is new, and forgets the oldest to stay bounded. */
+    fun add(id: String): Boolean {
+        if (!ids.add(id)) return false
+        if (ids.size > max) ids.remove(ids.first())
+        return true
+    }
+
+    fun contains(id: String): Boolean = id in ids
 }

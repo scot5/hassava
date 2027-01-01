@@ -99,3 +99,16 @@ internal class FakeAudioOutput : AudioOutput {
         release.complete(Unit)
     }
 }
+
+/** Fake speaker that fails at [play], like a platform player without an output device. */
+internal class FailingAudioOutput : AudioOutput {
+    var stopCount = 0
+
+    override suspend fun play(url: String) {
+        throw IllegalStateException("no audio device")
+    }
+
+    override fun stop() {
+        stopCount++
+    }
+}
