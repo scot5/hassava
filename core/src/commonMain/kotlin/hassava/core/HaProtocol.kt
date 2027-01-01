@@ -210,6 +210,13 @@ internal fun subscribeCommandsMessage(id: Int): String = buildJsonObject {
     put("type", "hassava/subscribe_commands")
 }.toString()
 
+/** Acknowledges a delivered background answer, so the integration deletes it (spec 02, 07). */
+internal fun backgroundAckMessage(id: Int, requestId: String): String = buildJsonObject {
+    put("id", id)
+    put("type", "hassava/background_ack")
+    put("request_id", requestId)
+}.toString()
+
 /** The result of an executed command, sent back to the integration (spec 02). */
 internal fun commandResultMessage(id: Int, commandId: String, result: CommandResult): String = buildJsonObject {
     put("id", id)
@@ -252,4 +259,55 @@ private fun parseInstantOrNull(text: String): Instant? = try {
     Instant.parse(text)
 } catch (_: Exception) {
     null
+}
+
+/** The event types of the background agent on the command subscription (spec 02). */
+internal const val BACKGROUND_EVENT_PENDING = "background_pending"
+internal const val BACKGROUND_EVENT_ANSWER = "background_answer"
+
+/** The answer status the integration sends for a request that did not succeed. */
+private const val BACKGROUND_STATUS_FAILED = "failed"
+
+/**
+ * Parses one background agent event of a hassava/subscribe_commands
+ * subscription (spec 02, 07). Returns null for another event type, a missing
+ * or empty request id, or an answer without text — there is nothing to show.
+ * [owner] is the screen token taken when the frame was read, not here: the
+ * asking run may already be over by the time a client handles the event.
+ *
+ * A missing or unknown status reads as a success and an absent age as fresh:
+ * showing the answer matters more than the speech decision, and the text of a
+ * failed request is a short reason either way.
+ */
+internal fun parseBackgroundEvent(event: JsonObject, owner: Any?): BackgroundEvent? {
+    val requestId = event["request_id"].str()
+    if (requestId.isNullOrEmpty()) return null
+    val query = event["query"].str() ?: ""
+    val agentName = event["agent_name"].str() ?: ""
+    return when (event["type"].str()) {
+        BACKGROUND_EVENT_PENDING -> BackgroundEvent.Pending(
+            requestId = requestId,
+            query = query,
+            agentName = agentName,
+            owner = owner,
+        )
+        BACKGROUND_EVENT_ANSWER -> {
+            val text = event["text"].str() ?: return null
+            BackgroundEvent.Answer(
+                requestId = requestId,
+                query = query,
+                agentName = agentName,
+                outcome = if (event["status"].str() == BACKGROUND_STATUS_FAILED) {
+                    BackgroundOutcome.FAILED
+                } else {
+                    BackgroundOutcome.SUCCESS
+                },
+                text = text,
+                ageSeconds = event["age_seconds"].int() ?: 0,
+                ttsUrl = event["tts_url"].str()?.takeIf { it.isNotEmpty() },
+                owner = owner,
+            )
+        }
+        else -> null
+    }
 }

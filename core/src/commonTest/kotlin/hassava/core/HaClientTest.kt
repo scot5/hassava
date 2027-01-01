@@ -21,6 +21,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration
@@ -1283,6 +1284,262 @@ class HaClientTest {
         assertEquals(ids.sorted(), ids)
     }
 
+    @Test
+    fun backgroundPendingAndAnswerReachTheFlowWithTheAskingScreen() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport, subscriptionId) = connectRegisteredClient(factory)
+        val events = mutableListOf<BackgroundEvent>()
+        val collectJob = launch { client.backgroundEvents.collect { events.add(it) } }
+        runCurrent()
+
+        val sheet = Any()
+        val runJob = launch { client.runTyped("Do I have any new email?", owner = sheet).collect {} }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+
+        transport.serverSends(backgroundPendingEvent(subscriptionId, "req-1"))
+        awaitUntil { events.isNotEmpty() }
+        val pending = events[0] as BackgroundEvent.Pending
+        assertEquals("req-1", pending.requestId)
+        assertEquals("do I have any new email?", pending.query)
+        assertEquals("Hermes", pending.agentName)
+        assertSame(sheet, pending.owner)
+
+        // The answer carries the same owner while the asking run is active.
+        transport.serverSends(backgroundAnswerEvent(subscriptionId, "req-1"))
+        awaitUntil { events.size == 2 }
+        assertSame(sheet, (events[1] as BackgroundEvent.Answer).owner)
+
+        val runId = lastRunCommand(transport)["id"]!!.jsonPrimitive.intOrNull!!
+        finishRun(transport, runId, "conv-1", "I'm asking Hermes")
+        runJob.join()
+        collectJob.cancel()
+    }
+
+    @Test
+    fun backgroundAnswerWithoutARunHasNoOwner() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport, subscriptionId) = connectRegisteredClient(factory)
+        val events = mutableListOf<BackgroundEvent>()
+        val collectJob = launch { client.backgroundEvents.collect { events.add(it) } }
+        runCurrent()
+
+        transport.serverSends(
+            backgroundAnswerEvent(
+                subscriptionId,
+                "req-1",
+                status = "failed",
+                text = "The background agent did not answer in time",
+                ageSeconds = 90,
+                ttsUrl = "/api/tts_proxy/a.mp3",
+            ),
+        )
+        awaitUntil { events.isNotEmpty() }
+        val answer = events[0] as BackgroundEvent.Answer
+        // No run is current, so no screen owns it: the app decides where it
+        // goes (spec 07: the main thread after the sheet was closed).
+        assertNull(answer.owner)
+        assertEquals(BackgroundOutcome.FAILED, answer.outcome)
+        assertEquals("The background agent did not answer in time", answer.text)
+        assertEquals(90, answer.ageSeconds)
+        assertEquals("/api/tts_proxy/a.mp3", answer.ttsUrl)
+        collectJob.cancel()
+    }
+
+    @Test
+    fun backgroundEventsArriveWithoutADeviceController() = runTest {
+        val factory = FakeTransportFactory()
+        // The watch registers without a device controller (spec 02, 07).
+        val (client, transport, subscriptionId) = connectRegisteredClient(factory, controller = null)
+        val events = mutableListOf<BackgroundEvent>()
+        val collectJob = launch { client.backgroundEvents.collect { events.add(it) } }
+        runCurrent()
+
+        transport.serverSends(backgroundPendingEvent(subscriptionId, "req-1"))
+        transport.serverSends(backgroundAnswerEvent(subscriptionId, "req-1"))
+        awaitUntil { events.size == 2 }
+        assertTrue(events[0] is BackgroundEvent.Pending)
+        assertEquals("Two new messages", (events[1] as BackgroundEvent.Answer).text)
+        collectJob.cancel()
+    }
+
+    @Test
+    fun backgroundEventOnARunIdNeverReachesTheRun() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport, _) = connectRegisteredClient(factory)
+        val runEvents = mutableListOf<PipelineEvent>()
+        val runJob = launch { client.runTyped("Hi").toList(runEvents) }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+        val runId = lastRunCommand(transport)["id"]!!.jsonPrimitive.intOrNull!!
+
+        val events = mutableListOf<BackgroundEvent>()
+        val collectJob = launch { client.backgroundEvents.collect { events.add(it) } }
+        runCurrent()
+        // Routed before the run's channel lookup: an answer on the run's own
+        // id is still a background event, not a pipeline event.
+        transport.serverSends(
+            """{"id":$runId,"type":"event","event":{"type":"background_answer","request_id":"req-7",""" +
+                """"query":"q","agent_name":"Hermes","status":"success","text":"forty-two","age_seconds":0}}""",
+        )
+        awaitUntil { events.size == 1 }
+        assertEquals("req-7", events[0].requestId)
+        assertTrue(runEvents.isEmpty())
+
+        // The run keeps collecting its own pipeline events afterwards.
+        transport.serverSends(
+            """{"id":$runId,"type":"event","event":{"type":"run-start","data":{"pipeline":"pid-1","language":"en","conversation_id":"conv-1"},"timestamp":"t"}}""",
+        )
+        awaitUntil { runEvents.isNotEmpty() }
+        finishRun(transport, runId, "conv-1", "Hello")
+        runJob.join()
+        collectJob.cancel()
+    }
+
+    @Test
+    fun acknowledgeBackgroundSendsTheRequestId() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport, _) = connectRegisteredClient(factory)
+        client.acknowledgeBackground("req-9")
+        awaitUntil { backgroundAcks(transport) == 1 }
+        val ack = Json.parseToJsonElement(
+            transport.sentTexts().last { it.contains("hassava/background_ack") },
+        ).jsonObject
+        assertEquals("hassava/background_ack", ack["type"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("req-9", ack["request_id"]?.jsonPrimitive?.contentOrNull)
+    }
+
+    @Test
+    fun repeatedAnswerIsDroppedAndAcknowledgedAgain() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport, subscriptionId) = connectRegisteredClient(factory)
+        val events = mutableListOf<BackgroundEvent>()
+        val collectJob = launch { client.backgroundEvents.collect { events.add(it) } }
+        runCurrent()
+
+        transport.serverSends(backgroundAnswerEvent(subscriptionId, "req-1"))
+        awaitUntil { events.size == 1 }
+        client.acknowledgeBackground("req-1")
+        awaitUntil { backgroundAcks(transport) == 1 }
+
+        // The integration re-sends it because the acknowledgement was lost:
+        // the app is not shown it twice, and the client acknowledges it again
+        // (spec 02).
+        transport.serverSends(backgroundAnswerEvent(subscriptionId, "req-1"))
+        awaitUntil { backgroundAcks(transport) == 2 }
+        advanceTimeBy(100)
+        runCurrent()
+        assertEquals(1, events.size)
+        collectJob.cancel()
+    }
+
+    @Test
+    fun playBackgroundAnswerRegistersTheActiveAudio() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport, _) = connectRegisteredClient(factory)
+        val output = FakeAudioOutput()
+        var result: BackgroundSpeech? = null
+        val playJob = launch { result = client.playBackgroundAnswer("/api/tts_proxy/a.mp3", output) }
+        awaitUntil { client.state.value.status == AssistStatus.SPEAKING }
+        assertEquals(listOf("http://ha.local:8123/api/tts_proxy/a.mp3"), output.played)
+
+        // A new run stops the speech like it stops a reply (spec 01, 07).
+        val runJob = launch { client.runTyped("Hi").collect {} }
+        awaitUntil { output.stopCount > 0 }
+        playJob.join()
+        assertEquals(BackgroundSpeech.Played, result)
+
+        val runId = lastRunCommand(transport)["id"]!!.jsonPrimitive.intOrNull!!
+        finishRun(transport, runId, "conv-1", "Hello")
+        runJob.join()
+    }
+
+    @Test
+    fun playBackgroundAnswerIsRefusedWhileARunIsActive() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport, _) = connectRegisteredClient(factory)
+        val runJob = launch { client.runTyped("Hi").collect {} }
+        awaitUntil { transport.sentTexts().any { it.contains("assist_pipeline/run") } }
+
+        val output = FakeAudioOutput()
+        assertEquals(BackgroundSpeech.Busy, client.playBackgroundAnswer("/a.mp3", output))
+        assertTrue(output.played.isEmpty())
+
+        val runId = lastRunCommand(transport)["id"]!!.jsonPrimitive.intOrNull!!
+        finishRun(transport, runId, "conv-1", "Hello")
+        runJob.join()
+    }
+
+    @Test
+    fun playBackgroundAnswerRefusesAForeignUrl() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, _, _) = connectRegisteredClient(factory)
+        val output = FakeAudioOutput()
+        // Absolute URL outside the HA origin: never played, like a reply's.
+        assertEquals(
+            BackgroundSpeech.Refused,
+            client.playBackgroundAnswer("https://evil.example/a.mp3", output),
+        )
+        assertTrue(output.played.isEmpty())
+        assertEquals(AssistStatus.IDLE, client.state.value.status)
+    }
+
+    @Test
+    fun playBackgroundAnswerReturnsToIdle() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, _, _) = connectRegisteredClient(factory)
+        val output = FakeAudioOutput()
+        val playJob = launch { client.playBackgroundAnswer("/a.mp3", output) }
+        awaitUntil { client.state.value.status == AssistStatus.SPEAKING }
+        output.finishPlayback()
+        playJob.join()
+        assertEquals(AssistStatus.IDLE, client.state.value.status)
+    }
+
+    @Test
+    fun playBackgroundAnswerReportsAPlaybackFailure() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, _, _) = connectRegisteredClient(factory)
+        val result = client.playBackgroundAnswer("/a.mp3", FailingAudioOutput())
+        assertEquals(BackgroundSpeech.Failed("no audio device"), result)
+        assertEquals(AssistStatus.IDLE, client.state.value.status)
+    }
+
+    @Test
+    fun cancelStopsOnlyItsOwnBackgroundSpeech() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, _, _) = connectRegisteredClient(factory)
+        val sheet = Any()
+        val output = FakeAudioOutput()
+        val playJob = launch { client.playBackgroundAnswer("/a.mp3", output, owner = sheet) }
+        awaitUntil { client.state.value.status == AssistStatus.SPEAKING }
+
+        // The other screen's Cancel leaves this screen's answer playing.
+        client.cancelActiveRun(Any())
+        advanceTimeBy(100)
+        runCurrent()
+        assertEquals(0, output.stopCount)
+        assertEquals(AssistStatus.SPEAKING, client.state.value.status)
+
+        // Its own Cancel stops it and returns the shared state to idle.
+        client.cancelActiveRun(sheet)
+        awaitUntil { output.stopCount > 0 }
+        playJob.join()
+        awaitUntil { client.state.value.status == AssistStatus.IDLE }
+    }
+
+    @Test
+    fun droppedConnectionStopsBackgroundSpeech() = runTest {
+        val factory = FakeTransportFactory()
+        val (client, transport, _) = connectRegisteredClient(factory)
+        val output = FakeAudioOutput()
+        val playJob = launch { client.playBackgroundAnswer("/a.mp3", output) }
+        awaitUntil { client.state.value.status == AssistStatus.SPEAKING }
+
+        transport.close()
+        awaitUntil { output.stopCount > 0 }
+        playJob.join()
+        awaitUntil { client.state.value.status == AssistStatus.ERROR }
+    }
+
     /**
      * Connects a client that registers with the integration, answers the
      * register and subscribe commands, and returns the client, the transport
@@ -1290,7 +1547,7 @@ class HaClientTest {
      */
     private suspend fun TestScope.connectRegisteredClient(
         factory: FakeTransportFactory,
-        controller: FakeDeviceController = FakeDeviceController(),
+        controller: DeviceController? = FakeDeviceController(),
         clock: Clock = FakeClock(Instant.parse("2026-12-25T12:00:00Z")),
         reRegisterInterval: Duration = 1.hours,
         answerSubscribe: Boolean = true,
@@ -1340,6 +1597,28 @@ class HaClientTest {
         expiresAt: String,
     ): String =
         """{"id":$subscriptionId,"type":"event","event":{"type":"command","command":{"id":"$commandId","command":"$name","arguments":$arguments,"expires_at":"$expiresAt"}}}"""
+
+    private fun backgroundPendingEvent(
+        subscriptionId: Int,
+        requestId: String,
+        query: String = "do I have any new email?",
+    ): String =
+        """{"id":$subscriptionId,"type":"event","event":{"type":"background_pending","request_id":"$requestId","query":"$query","agent_name":"Hermes"}}"""
+
+    private fun backgroundAnswerEvent(
+        subscriptionId: Int,
+        requestId: String,
+        text: String = "Two new messages",
+        status: String = "success",
+        ageSeconds: Int = 1,
+        ttsUrl: String? = null,
+    ): String {
+        val ttsField = if (ttsUrl == null) "" else ",\"tts_url\":\"$ttsUrl\""
+        return """{"id":$subscriptionId,"type":"event","event":{"type":"background_answer","request_id":"$requestId","query":"do I have any new email?","agent_name":"Hermes","status":"$status","text":"$text","age_seconds":$ageSeconds$ttsField}}"""
+    }
+
+    private fun backgroundAcks(transport: FakeTransport): Int =
+        transport.sentTexts().count { it.contains("hassava/background_ack") }
 
     private suspend fun TestScope.connectClient(factory: FakeTransportFactory): Pair<HaClient, FakeTransport> {
         val client = HaClient(

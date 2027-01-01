@@ -217,4 +217,89 @@ class HaProtocolTest {
         // Command payload is not an object.
         assertNull(parseCommandEvent(event("""{"type":"command","command":"volume.set"}"""), now))
     }
+
+    @Test
+    fun buildsBackgroundAckMessage() {
+        val ack = Json.parseToJsonElement(backgroundAckMessage(9, "req-1")).jsonObject
+        assertEquals(9, ack["id"]?.jsonPrimitive?.intOrNull)
+        assertEquals("hassava/background_ack", ack["type"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("req-1", ack["request_id"]?.jsonPrimitive?.contentOrNull)
+    }
+
+    @Test
+    fun parsesBackgroundPendingAndAnswer() {
+        fun event(text: String) = Json.parseToJsonElement(text).jsonObject
+        val owner = Any()
+        assertEquals(
+            BackgroundEvent.Pending("req-1", "do I have any new email?", "Hermes", owner),
+            parseBackgroundEvent(
+                event(
+                    """{"type":"background_pending","request_id":"req-1",""" +
+                        """"query":"do I have any new email?","agent_name":"Hermes"}""",
+                ),
+                owner,
+            ),
+        )
+        assertEquals(
+            BackgroundEvent.Answer(
+                requestId = "req-1",
+                query = "do I have any new email?",
+                agentName = "Hermes",
+                outcome = BackgroundOutcome.SUCCESS,
+                text = "Two new messages, one from the dentist",
+                ageSeconds = 12,
+                ttsUrl = "/api/tts_proxy/answer.mp3",
+                owner = owner,
+            ),
+            parseBackgroundEvent(
+                event(
+                    """{"type":"background_answer","request_id":"req-1","query":"do I have any new email?",""" +
+                        """"agent_name":"Hermes","status":"success","text":"Two new messages, one from the dentist",""" +
+                        """"tts_url":"/api/tts_proxy/answer.mp3","age_seconds":12}""",
+                ),
+                owner,
+            ),
+        )
+    }
+
+    @Test
+    fun parsesFailedAndBareBackgroundAnswers() {
+        fun event(text: String) = Json.parseToJsonElement(text).jsonObject
+        // A failure carries a short reason; no tts_url and no age read as
+        // fresh, and the missing query and name are empty rather than null.
+        val failed = parseBackgroundEvent(
+            event(
+                """{"type":"background_answer","request_id":"req-2","status":"failed",""" +
+                    """"text":"The background agent did not answer in time"}""",
+            ),
+            null,
+        )
+        assertEquals(
+            BackgroundEvent.Answer(
+                requestId = "req-2",
+                query = "",
+                agentName = "",
+                outcome = BackgroundOutcome.FAILED,
+                text = "The background agent did not answer in time",
+                ageSeconds = 0,
+                ttsUrl = null,
+                owner = null,
+            ),
+            failed,
+        )
+    }
+
+    @Test
+    fun dropsMalformedAndForeignBackgroundEvents() {
+        fun event(text: String) = Json.parseToJsonElement(text).jsonObject
+        // Another event type on the same subscription.
+        assertNull(parseBackgroundEvent(event("""{"type":"command","request_id":"r1"}"""), null))
+        // No request id, so no answer can be acknowledged.
+        assertNull(parseBackgroundEvent(event("""{"type":"background_pending","query":"hi"}"""), null))
+        assertNull(
+            parseBackgroundEvent(event("""{"type":"background_answer","request_id":"","text":"hi"}"""), null),
+        )
+        // An answer without text has nothing to show.
+        assertNull(parseBackgroundEvent(event("""{"type":"background_answer","request_id":"r2"}"""), null))
+    }
 }

@@ -223,18 +223,40 @@ acknowledged:
 
 ## Core
 
-- Add `BackgroundEvent.Pending` and `BackgroundEvent.Answer`, with a parser
-  beside `parseCommandEvent`.
-- `collectCommands` currently drops every event that is not a command. Route
-  these two types to a new `backgroundEvents` flow on `HaClient`.
-- Route them even when `deviceController` is null, as it is on the watch.
+Built in #58.
+
+- `BackgroundEvent.Pending` and `BackgroundEvent.Answer`, with
+  `parseBackgroundEvent` beside `parseCommandEvent`. The answer carries the
+  outcome, the text, `age_seconds` and an optional `tts_url`; a malformed
+  event is dropped, never half-shown.
+- `collectCommands` used to drop every event that is not a command. Both types
+  now go to `backgroundEvents` on `HaClient`, routed in `dispatch` before the
+  run-channel lookup, so they arrive even when no run is active and never
+  reach a run's collector. They also arrive when `deviceController` is null,
+  as it is on the watch.
+- **Each event is emitted once.** A repeated request id of the same type is
+  dropped, and an answer this client already acknowledged is acknowledged
+  again, so a lost acknowledgement does not leave the integration re-sending
+  forever (spec 02). The flow never blocks the connection loop: an answer
+  nobody collected stays unacknowledged, and the integration sends it again
+  on the next subscribe.
 - **Attribute a pending request to a screen.** The phone's main app and sheet
   share one client. `background_pending` arrives while the asking run is still
-  active, so take the owner token of `currentRunId` when the frame is read in
-  `dispatch`, not later in the collector. After a reconnect there is no owner.
-- Add `playBackgroundAnswer(url, audioOutput, owner)`. It must register its
-  output as the active audio, so a new run or Cancel stops it like any reply
-  (spec 01 § State machine). It is refused unless the status is `IDLE`.
+  active, so the owner token of `currentRunId` is taken when the frame is read
+  in `dispatch`, not later in the collector. After a reconnect there is no
+  owner, and `BackgroundEvent.owner` is null.
+- **`acknowledgeBackground(requestId)`** sends `hassava/background_ack`
+  (spec 02). The app calls it once it has taken the answer, because only then
+  may the integration delete it: a client that is not collecting still finds
+  the answer on its next subscribe.
+- **`playBackgroundAnswer(url, audioOutput, owner)`** speaks an answer and
+  returns `BackgroundSpeech.Played`, `Busy` (the status is not `IDLE`: keep
+  the answer and retry when it is), `Refused` (a URL outside the HA origin,
+  resolved with `HaConfig.resolveUrl`) or `Failed`. It fills the active-audio
+  slot, so a new run, `cancelActiveRun` with the same owner token, `stop()` or
+  a dropped connection ends the speech like it ends a reply, and the status is
+  `SPEAKING` while it plays (spec 01 § State machine). The slot's input is
+  optional for it: nothing is recording, so Cancel only stops the playback.
 
 ## Client behaviour
 
@@ -328,7 +350,7 @@ Automated:
 - [ ] A re-registration during a request does not lose the answer
 - [ ] An answer is never delivered to a different HA user
 - [ ] An agent error and the time limit both give a `failed` answer
-- [ ] A new run stops a background answer that is being spoken
+- [x] A new run stops a background answer that is being spoken (core, #58)
 - [ ] An answer arriving after Clear does not appear in the thread
 
 On a real device:
