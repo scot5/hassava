@@ -28,10 +28,17 @@ from .const import (
     COMMAND_TIMEOUT,
     COMMAND_VOLUME_SET,
     CONF_AGENT_NAME,
+    CONF_ALLOWED_AGENTS,
     CONF_BACKGROUND_AGENT,
+    CONF_DO_NOT_FORWARD_FOR,
+    CONF_ENABLED,
+    CONF_FORWARD_FOR,
     CONF_KEEP_ANSWERS_MINUTES,
     CONF_TIME_LIMIT_MINUTES,
+    DATA_HUB,
     DEFAULT_AGENT_NAME,
+    DEFAULT_DO_NOT_FORWARD_FOR,
+    DEFAULT_FORWARD_FOR,
     DEFAULT_KEEP_ANSWERS_MINUTES,
     DEFAULT_TIME_LIMIT_MINUTES,
     DOMAIN,
@@ -139,6 +146,16 @@ def _expires_at() -> str:
     return expires.isoformat().replace("+00:00", "Z")
 
 
+def current_hub(hass: HomeAssistant) -> HassavaHub | None:
+    """Return the hub, or None when the config entry is not set up.
+
+    The WS command handlers, the HA action and the LLM tool (spec 07) all
+    look the hub up at call time, so they keep working across a reload.
+    """
+    data = hass.data.get(DOMAIN) or {}
+    return data.get(DATA_HUB)
+
+
 class HassavaHub:
     """Tracks registered clients and dispatches commands to them."""
 
@@ -154,6 +171,7 @@ class HassavaHub:
         self.sessions: dict[str, ClientSession] = {}
         self._entities: dict[str, Any] = {}
         self._add_entities: Any = None
+        self._background_switch: Any = None
         self._command_log: deque[CommandLogEntry] = deque(maxlen=COMMAND_LOG_SIZE)
         # Background requests per client_id, then request_id (spec 07).
         self.background_requests: dict[str, dict[str, BackgroundRequest]] = {}
@@ -274,6 +292,82 @@ class HassavaHub:
         )
         return float(minutes) * 60
 
+    @property
+    def background_agent_id(self) -> str | None:
+        """The configured background agent entity id, or None (spec 07).
+
+        None means the feature is off. The LLM tool compares this with the
+        agent handling a tool call, so the background agent cannot hand a
+        question to itself.
+        """
+        return self._options().get(CONF_BACKGROUND_AGENT) or None
+
+    @property
+    def background_agent_name(self) -> str:
+        """The name used in the tool text and the spoken confirmation.
+
+        The spoken-name option wins when it is set. Otherwise the chosen
+        agent entity's name is used, so renaming the agent in HA renames it
+        everywhere; the spec's default is the last resort (spec 07).
+        """
+        configured = self._options().get(CONF_AGENT_NAME)
+        if configured:
+            return str(configured)
+        agent_id = self.background_agent_id
+        if agent_id is not None:
+            state = self.hass.states.get(agent_id)
+            if state is not None and state.name:
+                return state.name
+        return DEFAULT_AGENT_NAME
+
+    @property
+    def background_forward_for(self) -> str:
+        """What the model should hand over, as the user configured it."""
+        return (
+            self._options().get(CONF_FORWARD_FOR) or DEFAULT_FORWARD_FOR
+        )
+
+    @property
+    def background_do_not_forward_for(self) -> str:
+        """What the model must keep to itself, as the user configured it."""
+        return (
+            self._options().get(CONF_DO_NOT_FORWARD_FOR) or DEFAULT_DO_NOT_FORWARD_FOR
+        )
+
+    @property
+    def background_allowed_agents(self) -> list[str]:
+        """The conversation agents that may hand a question over.
+
+        Empty means any agent except the background agent itself.
+        """
+        return list(self._options().get(CONF_ALLOWED_AGENTS) or [])
+
+    @property
+    def background_enabled(self) -> bool:
+        """Whether the feature is switched on; on unless turned off."""
+        return bool(self._options().get(CONF_ENABLED, True))
+
+    @callback
+    def set_background_enabled(self, enabled: bool) -> None:
+        """Turn the feature on or off, stored in the entry's options.
+
+        The switch entity calls this; the hub reads the value live, so both
+        routes refuse while it is off (spec 07).
+        """
+        options = dict(self._options())
+        options[CONF_ENABLED] = enabled
+        self.hass.config_entries.async_update_entry(self.entry, options=options)
+
+    def set_background_switch(self, entity: Any) -> None:
+        """Keep the switch entity, which is the exposure point for the tool."""
+        self._background_switch = entity
+
+    @property
+    def background_switch_entity_id(self) -> str | None:
+        """The switch's entity id, or None before the platform is set up."""
+        entity = self._background_switch
+        return getattr(entity, "entity_id", None) if entity is not None else None
+
     def start_background(
         self,
         device_id: str,
@@ -287,10 +381,11 @@ class HassavaHub:
         a clear reason when the request is refused. Questions and answers
         are never written to the command log or HA's log.
         """
-        options = self._options()
-        agent_id = options.get(CONF_BACKGROUND_AGENT)
-        if not agent_id:
+        agent_id = self.background_agent_id
+        if agent_id is None:
             raise HomeAssistantError("No background agent is configured")
+        if not self.background_enabled:
+            raise HomeAssistantError("The background agent is switched off")
         session = next(
             (s for s in self.sessions.values() if s.device_id == device_id), None
         )
@@ -323,7 +418,7 @@ class HassavaHub:
             language=language or self.hass.config.language,
             user_id=user_id,
             agent_id=agent_id,
-            agent_name=options.get(CONF_AGENT_NAME, DEFAULT_AGENT_NAME),
+            agent_name=self.background_agent_name,
             time_limit_seconds=self._time_limit_seconds(),
         )
         self.background_requests.setdefault(session.client_id, {})[

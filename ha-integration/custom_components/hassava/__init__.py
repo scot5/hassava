@@ -32,7 +32,7 @@ from .const import (
     RESULT_VALUES,
     SERVICE_ASK_BACKGROUND,
 )
-from .hub import HassavaHub
+from .hub import HassavaHub, current_hub
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -80,16 +80,10 @@ ASK_BACKGROUND_SCHEMA = vol.Schema(
 )
 
 
-def _get_hub(hass: HomeAssistant) -> HassavaHub | None:
-    """Return the hub, or None when the config entry is not set up."""
-    data = hass.data.get(DOMAIN) or {}
-    return data.get(DATA_HUB)
-
-
 @callback
 def _handle_register(hass: HomeAssistant, connection, msg: dict) -> None:
     """Register a client: create or update its HA device and session."""
-    hub = _get_hub(hass)
+    hub = current_hub(hass)
     if hub is None:
         connection.send_error(msg["id"], "not_loaded", ERR_NOT_SET_UP)
         return
@@ -115,7 +109,7 @@ def _handle_register(hass: HomeAssistant, connection, msg: dict) -> None:
 @callback
 def _handle_subscribe(hass: HomeAssistant, connection, msg: dict) -> None:
     """Subscribe a registered client to commands pushed as events."""
-    hub = _get_hub(hass)
+    hub = current_hub(hass)
     if hub is None:
         connection.send_error(msg["id"], "not_loaded", ERR_NOT_SET_UP)
         return
@@ -136,7 +130,7 @@ def _handle_subscribe(hass: HomeAssistant, connection, msg: dict) -> None:
 @callback
 def _handle_command_result(hass: HomeAssistant, connection, msg: dict) -> None:
     """Complete the pending command with the client's result."""
-    hub = _get_hub(hass)
+    hub = current_hub(hass)
     if hub is not None:
         # Unknown command ids are ignored inside the hub.
         hub.handle_command_result(connection, msg)
@@ -149,7 +143,7 @@ def _handle_background_ack(hass: HomeAssistant, connection, msg: dict) -> None:
 
     Unknown request ids are ignored inside the hub.
     """
-    hub = _get_hub(hass)
+    hub = current_hub(hass)
     if hub is not None:
         session = hub.session_for_connection(connection)
         if session is not None:
@@ -164,7 +158,7 @@ def _handle_ask_background(hass: HomeAssistant, call) -> None:
     The request is bound to the HA user behind the call; the answer goes
     only to a session of that same user (spec 07).
     """
-    hub = _get_hub(hass)
+    hub = current_hub(hass)
     if hub is None:
         raise HomeAssistantError(ERR_NOT_SET_UP)
     hub.start_background(
